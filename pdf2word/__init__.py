@@ -9,5 +9,5 @@ pdf2word —— PDF 转可编辑 Word / PDF 拆分 / PDF 表格转 Excel（本�
 不引入 PyMuPDF / pdf2docx / MinerU。
 """
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __app_name__ = "PDF 工具"
