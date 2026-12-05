@@ -73,6 +73,9 @@ class SplitPage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # 整页可拖入。以前只有虚线框接文件，落在页签其他地方的松手会
+        # 冒泡到主窗口、被当成转 Word 的文件（拖放落点 bug）。
+        self.setAcceptDrops(True)
         self._thread: Optional[QThread] = None
         self._worker: Optional[SplitWorker] = None
         self._running = False

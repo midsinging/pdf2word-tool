@@ -219,7 +219,16 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, event: QDropEvent) -> None:
         paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-        if paths:
+        if not paths:
+            return
+        # 没落在某个页签内部、冒泡到窗口的松手（如落在页签栏），也算当前页签的。
+        # 以前一律塞给转 Word，拆分/转 Excel 页签上一松手文件就跑错了页签。
+        idx = self.tabs.currentIndex()
+        if idx == 1:
+            self.split_page._on_dropped(paths)
+        elif idx == 2:
+            self.xlsx_page._on_dropped(paths)
+        else:
             self._on_dropped(paths)
 
     def _on_dropped(self, paths: List[str]) -> None:
