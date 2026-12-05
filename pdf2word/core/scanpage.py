@@ -637,13 +637,21 @@ def scan_page_items(pil, items, stats: dict) -> list:
     ]
 
 
-def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict) -> None:
-    """OCR 并转换一页扫描件。"""
+def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict, sections=None) -> bool:
+    """
+    OCR 并转换一页扫描件。返回转正后这页是否横版（宽 > 高）。
+
+    横竖以**转正后**的图为准：横版表格被竖着扫进竖版页时，转正后才是横版，
+    Word 里这几页要横过来放（sections 传入时会先切到对应方向的节再写内容）。
+    """
     pil, items, _angle = read_scanned_page(pdf_doc, page_idx, stats)
+    landscape = pil.size[0] > pil.size[1]
+    if sections is not None:
+        sections.begin(landscape)
     # 翻拍特征在转正后的图上算，方向不影响结论
     stats["photo_scores"].append(estimate_photo_likelihood(pil))
     if not items:
-        return
+        return landscape
 
     img_w, _ = pil.size
     for item in scan_page_items(pil, items, stats):
@@ -652,3 +660,4 @@ def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict) -> None:
             stats["ocr_lines"] += item["para"].get("line_count", 1)
         else:
             write_table(doc, item["rows"], stats, merges=item.get("merges"))
+    return landscape

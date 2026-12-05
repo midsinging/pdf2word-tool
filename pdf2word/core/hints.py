@@ -186,6 +186,14 @@ def build_hints(stats: dict) -> Hints:
     # 表格：一期能重建"带框扫描表格"，失败时必须明说，不能让用户以为表已经好了
     messages.extend(_scan_table_messages(stats))
 
+    # 横版页面：这几页在 Word 里是横放的（照 WPS 的做法），方向变了要说一声
+    landscape = stats.get("landscape_pages", 0) or 0
+    if landscape:
+        messages.append(
+            f"有 {landscape} 页内容是横版（含被竖着扫进来的横版表格），"
+            "Word 里这几页已按横版页面排版（页面横放），请核对页面方向。"
+        )
+
     return Hints(level=level, messages=messages)
 
 

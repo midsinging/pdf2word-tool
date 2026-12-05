@@ -538,6 +538,83 @@ def make_scan_tables(cross_src: str) -> list:
     ]
 
 
+def make_sideways_scan(path: str) -> dict:
+    """
+    横版表格扫描样本：横排的 8 列表格侧躺在竖版页上（内容整体转 90°）。
+
+    对应真实公文"附件表打横印"的形态：纸是竖的、表是横的，要侧头看。
+    验收：转正后重建出表格；Word 里这一页按**横版页面**输出（页面横放）。
+    """
+    import pypdfium2 as pdfium
+    from reportlab.lib.utils import ImageReader
+
+    src = os.path.join(GEN, "_横版表源.pdf")
+    land_w, land_h = PAGE_H, PAGE_W  # 横版画布
+    c = canvas.Canvas(src, pagesize=(land_w, land_h))
+    c.setTitle("横版表格合成样本")
+
+    # 横版页面宽，列宽放大 1.5 倍铺满
+    cols = [(t, w * 1.5) for t, w in _COLS]
+    total_w = sum(w for _t, w in cols)
+    x0 = (land_w - total_w) / 2
+    header_h, row_h = 26.0, 22.0
+
+    c.setFont(FONT, 14)
+    c.drawCentredString(land_w / 2, land_h - MARGIN, "附件1 横版表格合成样本（内容侧躺）")
+    y = land_h - MARGIN - 30
+
+    c.setFont(FONT, 9)
+    x = x0
+    for title, w in cols:
+        c.rect(x, y - header_h, w, header_h)
+        c.drawCentredString(x + w / 2, y - header_h + 8, title)
+        x += w
+    y -= header_h
+
+    c.setFont(FONT, 7)
+    for r in range(1, 13):  # 表头 1 行 + 数据 12 行
+        x = x0
+        for ci, (_t, w) in enumerate(cols):
+            c.rect(x, y - row_h, w, row_h)
+            c.drawString(x + 1.5, y - row_h + 6, _cell_text(r, ci))
+            x += w
+        y -= row_h
+    c.save()
+
+    # 渲染成图后整体转 90° 塞回竖版页 → 侧躺的扫描件（与真实附件表同形态）
+    doc = pdfium.PdfDocument(src)
+    pil = doc[0].render(scale=200 / 72.0).to_pil().convert("RGB")
+    doc.close()
+    pil = pil.rotate(-90, expand=True)
+    tmp = path + "_p.jpg"
+    pil.save(tmp, quality=88)
+    c2 = canvas.Canvas(path, pagesize=A4)
+    c2.drawImage(ImageReader(tmp), 0, 0, width=PAGE_W, height=PAGE_H)
+    c2.showPage()
+    c2.save()
+    os.remove(tmp)
+    os.remove(src)
+
+    return {
+        "id": "scan_table_sideways",
+        "file": os.path.relpath(path, ROOT),
+        "category": "扫描件表格",
+        "origin": "generated",
+        "pages": 1,
+        "note": "横版 8 列表格侧躺在竖版页上（内容转 90°，200dpi 图片 PDF）",
+        "expect": {
+            "auto_check": "转正后重建出 8 列 × 13 行表格，且 Word 里这一页是横版页面（页面横放）",
+            "hard_fail": "方向不转正、表格挤回竖版页面、或重建出列数不对的表",
+        },
+        "ground_truth": {
+            "columns": 8,
+            "rows": 13,
+            "rotated_pages": 1,
+            "landscape_pages": 1,
+        },
+    }
+
+
 # ---------------------------------------------------------------- 加密
 
 def make_encrypted(src: str, out_128: str, out_256: str) -> list:
@@ -790,6 +867,7 @@ def main(argv=None) -> int:
     )
     infos += make_broken(two_col, trunc, xref)
     infos += make_scan_tables(cross_h)
+    infos.append(make_sideways_scan(os.path.join(GEN, "扫描表格_横版转正.pdf")))
 
     if args.big:
         infos.append(make_huge_bytes(os.path.join(BIG, "超大_201MB.pdf")))

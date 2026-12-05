@@ -189,6 +189,30 @@ def check_cross_page_table(docx_path: str, info: dict) -> dict:
     }
 
 
+def _section_layout(docx_path: str):
+    """
+    节方向列表 + 每张表落在第几个节（按 body 顺序数分节符）。
+
+    方向值同 python-docx 的 WD_ORIENT：0=竖版、1=横版。
+    横版表格页的验收就看这两样：内容横版的页必须进横节（Word 页面横放）。
+    """
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    doc = Document(docx_path)
+    orients = [int(s.orientation) for s in doc.sections]
+    table_secs = []
+    sec = 0
+    for el in doc.element.body:
+        if el.tag == qn("w:tbl"):
+            table_secs.append(sec)
+        elif el.tag == qn("w:p"):
+            ppr = el.find(qn("w:pPr"))
+            if ppr is not None and ppr.find(qn("w:sectPr")) is not None:
+                sec += 1
+    return orients, table_secs
+
+
 def check_scan_table(docx_path: str, stats: dict, info: dict) -> dict:
     """扫描件表格重建的三种预期：重建成功 / 明确拒绝（倾斜）/ 无框不硬凑。"""
     from docx import Document
@@ -225,6 +249,7 @@ def check_scan_table(docx_path: str, stats: dict, info: dict) -> dict:
         # 这份公文第 5、6 页各有一张横排附件表（汇总表 / 明细表）。
         # 只要有一页没转正，第二张表就整页读成竖排乱码 —— 所以既要验转正页数，
         # 也要验"两张表都在"，只验首表会把旧 bug 当成合格。
+        # 横版内容还必须进横节（Word 页面横放），挤回竖版页面就是没做完。
         tables = doc.tables
         second = None
         for t in tables[1:]:
@@ -232,8 +257,11 @@ def check_scan_table(docx_path: str, stats: dict, info: dict) -> dict:
             if rows:
                 second = {"rows": len(rows), "cols": len(rows[0])}
                 break
+        orients, table_secs = _section_layout(docx_path)
+        land_ok = bool(table_secs) and all(orients[s] == 1 for s in table_secs) and orients[-1] == 1
         ok = (
             (stats.get("rotated_pages") or 0) >= gt.get("rotated_pages", 2)
+            and (stats.get("landscape_pages") or 0) >= 2
             and rebuilt >= gt.get("tables", 2)
             and len(tables) >= gt.get("tables", 2)
             and first is not None
@@ -242,18 +270,53 @@ def check_scan_table(docx_path: str, stats: dict, info: dict) -> dict:
             and second is not None
             and second["cols"] >= 8
             and second["rows"] >= 3
+            and land_ok
         )
         return {
-            "check": "两页横排表都转正 + 两张表都重建（汇总表 / 明细表）",
+            "check": "两页横排表都转正 + 两张表都重建 + 都进横版页面（页面横放）",
             "rotated_pages": stats.get("rotated_pages"),
+            "landscape_pages": stats.get("landscape_pages"),
             "rebuilt": rebuilt,
             "tables_in_docx": len(tables),
+            "section_orients": orients,
+            "table_sections": table_secs,
             "first_table": first,
             "second_table": second,
             "value": (
                 f"转正 {stats.get('rotated_pages')} 页；重建 {rebuilt} 张；docx 里 {len(tables)} 张表；"
                 f"首表 {first['rows'] if first else 0}行×{first['cols'] if first else 0}列；"
-                f"次表 {second['rows'] if second else 0}行×{second['cols'] if second else 0}列"
+                f"次表 {second['rows'] if second else 0}行×{second['cols'] if second else 0}列；"
+                f"节方向 {orients} 表在节 {table_secs}（1=横版）"
+            ),
+            "passed": ok,
+        }
+
+    if sid.endswith("sideways"):
+        gt = info.get("ground_truth", {})
+        # 横版表格侧躺在竖版纸上：转正后重建，且整页输出为横版页面。
+        orients, table_secs = _section_layout(docx_path)
+        ok = (
+            (stats.get("rotated_pages") or 0) >= gt.get("rotated_pages", 1)
+            and (stats.get("landscape_pages") or 0) >= gt.get("landscape_pages", 1)
+            and rebuilt >= 1
+            and first is not None
+            and first["cols"] == gt.get("columns")
+            and first["rows"] == gt.get("rows")
+            and orients == [1]
+            and table_secs == [0]
+        )
+        return {
+            "check": "转正后重建 8 列 × 13 行表格，且整页是横版页面（页面横放）",
+            "rotated_pages": stats.get("rotated_pages"),
+            "landscape_pages": stats.get("landscape_pages"),
+            "rebuilt": rebuilt,
+            "first_table": first,
+            "section_orients": orients,
+            "table_sections": table_secs,
+            "value": (
+                f"转正 {stats.get('rotated_pages')} 页；重建 {rebuilt} 张；"
+                f"首表 {first['rows'] if first else 0}行×{first['cols'] if first else 0}列；"
+                f"节方向 {orients} 表在节 {table_secs}（1=横版）"
             ),
             "passed": ok,
         }
@@ -380,7 +443,10 @@ def run_one(info: dict, keep: bool = True) -> dict:
         item["seconds"] = round(time.time() - t0, 2)
         item["stats"] = {
             k: stats.get(k)
-            for k in ("pages", "text_pages", "scanned_pages", "paragraphs", "tables", "chars", "ocr_avg")
+            for k in (
+                "pages", "text_pages", "scanned_pages", "paragraphs", "tables",
+                "chars", "ocr_avg", "rotated_pages", "landscape_pages",
+            )
         }
     except Pdf2WordError as exc:
         item.update({"status": "convert_error", "value": f"转换失败：{exc.code}", "passed": False})

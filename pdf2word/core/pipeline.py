@@ -24,7 +24,7 @@ from ..infra.errors import CancelledError, CorruptedPdfError, Pdf2WordError
 from ..infra.limits import MAX_FILE_BYTES, MAX_PAGES
 from ..infra.naming import resolve_before_save
 from ..infra.probe import probe
-from .docx_writer import new_document
+from .docx_writer import PageSections, new_document
 from .hints import build_hints
 from .scanpage import convert_scanned_page
 from .textpage import convert_text_page, is_scanned_page
@@ -61,6 +61,7 @@ def new_stats() -> dict:
         "scan_table_cells": 0,
         "scan_table_failed": {},
         "rotated_pages": 0,
+        "landscape_pages": 0,
     }
 
 
@@ -92,6 +93,14 @@ def _finalize_stats(stats: dict, seconds: float) -> dict:
     return stats
 
 
+def _media_landscape(page) -> bool:
+    """文字版页面的横竖看纸张方向；/Rotate 90/270 的页面方向翻转。"""
+    w, h = float(page.width), float(page.height)
+    if int((page.rotation or 0) / 90) % 2 == 1:
+        w, h = h, w
+    return w > h
+
+
 def convert(
     pdf_path: str,
     out_path: str,
@@ -114,6 +123,8 @@ def convert(
 
     stats = new_stats()
     doc = new_document()
+    # 横版页（转正后含横版表格的扫描件）进横节，竖版页进竖节，见 PageSections
+    sections = PageSections(doc)
 
     # pdfium 必须开在 try 之内：预检用的是 pdfplumber，pdfplumber 能开不代表
     # pdfium 也能开。放在 try 外时，pdfium 的异常不会被包装成 CorruptedPdfError，
@@ -135,13 +146,15 @@ def convert(
                 stats["pages"] += 1
                 if is_scanned_page(page):
                     stats["scanned_pages"] += 1
-                    convert_scanned_page(pdfium_doc, i, doc, stats)
+                    # 扫描件要转正后才知道横竖，节切换在 convert_scanned_page 内做
+                    landscape = convert_scanned_page(pdfium_doc, i, doc, stats, sections)
                 else:
                     stats["text_pages"] += 1
+                    landscape = _media_landscape(page)
+                    sections.begin(landscape)
                     convert_text_page(page, doc, stats)
-
-                if i < limit - 1:
-                    doc.add_page_break()
+                if landscape:
+                    stats["landscape_pages"] += 1
     except Pdf2WordError:
         raise
     except Exception as exc:

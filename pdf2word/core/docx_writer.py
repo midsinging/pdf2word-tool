@@ -8,6 +8,7 @@ docx 写出层：把段落与表格数据落成 python-docx 对象。
 from __future__ import annotations
 
 from docx import Document
+from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt, RGBColor
@@ -27,6 +28,51 @@ TABLE_FONT_SIZE = 9
 def new_document() -> Document:
     """新建一个空白 docx。"""
     return Document()
+
+
+def set_section_landscape(section, landscape: bool) -> None:
+    """把一节的纸张方向设为横版/竖版。
+
+    python-docx 只写 w:orient 属性、不会自动交换纸张宽高，这里手动换，
+    保证"方向属性 = 宽高关系"始终一致。
+    """
+    w, h = section.page_width, section.page_height
+    if landscape and w < h:
+        section.page_width, section.page_height = h, w
+    elif not landscape and w > h:
+        section.page_width, section.page_height = h, w
+    section.orientation = WD_ORIENT.LANDSCAPE if landscape else WD_ORIENT.PORTRAIT
+
+
+class PageSections:
+    """
+    按源页横竖切换 Word 的节方向：横版页（含转正后是横版的扫描件）进横节，
+    竖版页进竖节，方向不变就只分页不换节。
+
+    为什么按页分节：横版附件表挤在竖版页面上会缩成一团（真实公文 20 列
+    明细表在竖页上每个格子不足半厘米），照 WPS 的做法把这几页的 Word 页面
+    横过来，正文仍保持竖版 —— 一份文档里横竖混排，各按各的方向。
+    """
+
+    def __init__(self, doc):
+        self._doc = doc
+        self._landscape = None
+
+    def begin(self, landscape: bool) -> None:
+        """在写一页内容之前调用。方向变了就插新节并设方向，没变只分页。"""
+        if self._landscape is None:
+            set_section_landscape(self._doc.sections[0], landscape)
+        elif landscape == self._landscape:
+            self._doc.add_page_break()
+        else:
+            sec = self._doc.add_section(WD_SECTION.NEW_PAGE)
+            set_section_landscape(sec, landscape)
+        self._landscape = landscape
+
+    @property
+    def current(self):
+        """当前节方向：True 横版 / False 竖版 / None 还没写第一页。"""
+        return self._landscape
 
 
 def write_paragraph(doc, para: dict, stats: dict, page_width: float) -> None:
