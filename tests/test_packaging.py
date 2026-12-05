@@ -47,9 +47,10 @@ class TestDocsDeclared(unittest.TestCase):
         self.assertEqual(no_ph, [], f"这些说明文件丢了 {{VERSION}} 占位，打包后版本号不会更新：{no_ph}")
 
     def test_user_guide_covers_the_misreadable_rules(self):
-        """说明书必须写清两条最容易被当成 bug 的设计。"""
+        """说明书必须写清最容易被当成 bug 的设计（2026-12-05 起是全文导出）。"""
         text = (DOCS_DIR / "使用说明.txt").read_text(encoding="utf-8")
-        self.assertIn("只导出表格", text, "转 Excel 只导表格是设计如此，必须写明")
+        self.assertIn("全文导出", text, "转 Excel 是全文导出（照 WPS），必须写明")
+        self.assertIn("一个字都不丢", text, "要明说正文/落款都在表里，否则用户会来问")
         self.assertIn("已知边界", text, "已知边界章节不能省，否则用户会把边界当缺陷")
 
     def test_license_notice_covers_lgpl_and_agpl(self):

@@ -223,6 +223,110 @@ def append_rows(
     return len(data)
 
 
+def write_table_block(
+    ws: Worksheet,
+    start_row: int,
+    rows: Sequence[Sequence[Optional[str]]],
+    merges=None,
+) -> int:
+    """
+    把一张表从 start_row 开始写进已有工作表，返回占用的行数。
+
+    merges 是 (r1,c1,r2,c2) 相对表格自身的合并矩形，写出时整体下移。
+    首行按表头样式（加粗、浅底、换行），其余按正文并加边框。
+    """
+    data = _normalize_rows(rows)
+    if not data:
+        return 0
+    n_cols = len(data[0])
+    for i, row in enumerate(data):
+        for j, raw in enumerate(row):
+            cell = _put(ws, start_row + i, j + 1, raw)
+            cell.font = HEADER_FONT if i == 0 else BODY_FONT
+            cell.border = BORDER
+            if i == 0:
+                cell.fill = HEADER_FILL
+                cell.alignment = LEFT_WRAP
+            else:
+                cell.alignment = (
+                    LEFT_WRAP if display_width(str(raw or "")) > WRAP_THRESHOLD else LEFT
+                )
+    for r1, c1, r2, c2 in merges or ():
+        ws.merge_cells(
+            start_row=start_row + r1,
+            start_column=c1 + 1,
+            end_row=start_row + r2,
+            end_column=c2 + 1,
+        )
+    return len(data)
+
+
+def write_document_sheet(
+    workbook: Workbook,
+    title: str,
+    stream: Sequence[dict],
+    used_titles: Optional[Set[str]] = None,
+) -> Worksheet:
+    """
+    把整份文档的内容流写成**一张**工作表（照 WPS 的做法）：
+    红头、标题、正文、落款逐行排，表格依次排在原文位置。
+
+    stream 项：{"kind": "para", "para": {...}} / {"kind": "title", "text": ...}
+    / {"kind": "table", "rows": [...], "merges": ...}。
+    段落与标题只占 A 列（长文自动溢出到右边空列，Excel 的默认行为，不加框）；
+    表格按自己的列数展开，前后各留一行空行分隔。
+    """
+    used = used_titles if used_titles is not None else set()
+    name = sanitize_sheet_title(title, used)
+    used.add(name.lower())
+    ws = workbook.create_sheet(name)
+
+    row = 1
+    prev_kind = None
+    for item in stream:
+        kind = item.get("kind")
+        if kind == "para":
+            text = (item.get("para") or {}).get("text", "")
+            cell = _put(ws, row, 1, text)
+            cell.font = BODY_FONT
+            cell.alignment = LEFT
+            row += 1
+            prev_kind = "para"
+        elif kind == "title":
+            cell = _put(ws, row, 1, item.get("text", ""))
+            cell.font = Font(bold=True, size=11)
+            cell.alignment = LEFT
+            row += 1
+            prev_kind = "title"
+        elif kind == "table":
+            # 表格数据可能直接放在项里，也可能挂在 block（TableBlock）上
+            blk = item.get("block")
+            rows = item.get("rows")
+            if rows is None and blk is not None:
+                rows = getattr(blk, "rows", [])
+            merges = item.get("merges")
+            if merges is None and blk is not None:
+                merges = getattr(blk, "merges", None)
+            if prev_kind is not None:
+                row += 1  # 表前空一行，与正文隔开
+            used_rows = write_table_block(ws, row, rows or [], merges)
+            row += used_rows + 1  # 表后空一行
+            prev_kind = "table"
+
+    # 列宽：按整列最长内容估算（段落只占 A 列，长文溢出显示，不硬撑宽）
+    n_cols = max(ws.max_column, 1)
+    for j in range(n_cols):
+        widest = 0
+        for r in range(1, ws.max_row + 1):
+            val = ws.cell(row=r, column=j + 1).value
+            text = "" if val is None else str(val)
+            widest = max(widest, max((display_width(line) for line in text.split("\n")), default=0))
+        ws.column_dimensions[get_column_letter(j + 1)].width = min(
+            max(widest + 2, MIN_COL_WIDTH), MAX_COL_WIDTH
+        )
+    return ws
+
+
 def finalize(workbook: Workbook, remove_default: bool = True) -> Workbook:
     """删掉 openpyxl 自建的空白 sheet（只在没写任何表时保留，避免空工作簿）。"""
     if remove_default and len(workbook.worksheets) > 1:

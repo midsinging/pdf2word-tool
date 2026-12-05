@@ -227,8 +227,13 @@ def color_of(line):
     return None
 
 
-def convert_text_page(page, doc, stats: dict) -> None:
-    """转换一页文字版 PDF。"""
+def text_page_items(page, stats: dict) -> list:
+    """
+    一页文字版 PDF -> 有序内容流（段落 / 表标题 / 表格），Word 与 Excel 共用。
+
+    顺序：单栏按 y 排（正文、表、表下说明天然交错）；双栏保持"先左栏后右栏"
+    的阅读序，表格按 y 插到段落之间 —— 双栏的段落 y 值是来回跳的，按 y 排会读乱。
+    """
     pw = page.width
 
     # 1) 表格：多策略选最优 + 真表格校验
@@ -249,7 +254,8 @@ def convert_text_page(page, doc, stats: dict) -> None:
                 return True
         return False
 
-    # 2) 表格修正并写出
+    # 2) 表格修正，产出内容项（标题贴着表格）
+    table_items = []
     for t in tables:
         try:
             raw = t.extract()
@@ -261,9 +267,11 @@ def convert_text_page(page, doc, stats: dict) -> None:
         for f in result["fixes"]:
             stats["table_fixes"].append(f)
         for title in result["titles"]:
-            write_table_title(doc, title, stats)
+            table_items.append({"kind": "title", "text": title, "y": t.bbox[1] - 1})
         for tbl in result["tables"]:
-            write_table(doc, tbl, stats)
+            table_items.append(
+                {"kind": "table", "rows": tbl, "merges": None, "y": t.bbox[1]}
+            )
 
     # 3) 表格外文字 -> 行 -> 段落合并
     words = [
@@ -293,5 +301,26 @@ def convert_text_page(page, doc, stats: dict) -> None:
     for d in debug:
         stats["merge_decisions"].append(d)
 
-    for para in paras:
-        write_paragraph(doc, para, stats, pw)
+    para_items = [{"kind": "para", "para": p, "y": p["top"]} for p in paras]
+
+    if cols:
+        # 双栏：段落顺序就是阅读顺序，不能重排；表按 y 插进去
+        items = list(para_items)
+        for tbl in sorted(table_items, key=lambda d: d["y"]):
+            pos = next((k for k, it in enumerate(items) if it["y"] > tbl["y"]), len(items))
+            items.insert(pos, tbl)
+        return items
+
+    return sorted(para_items + table_items, key=lambda d: d["y"])
+
+
+def convert_text_page(page, doc, stats: dict) -> None:
+    """转换一页文字版 PDF。"""
+    pw = page.width
+    for item in text_page_items(page, stats):
+        if item["kind"] == "para":
+            write_paragraph(doc, item["para"], stats, pw)
+        elif item["kind"] == "title":
+            write_table_title(doc, item["text"], stats)
+        else:
+            write_table(doc, item["rows"], stats, merges=item.get("merges"))

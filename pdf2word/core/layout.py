@@ -68,9 +68,14 @@ def should_merge(prev, cur, page_width, right_margin_ratio=0.80,
         return False, "date_or_issuer"
 
     # 4. 上一行右端接近右边距 -> 段内续行，合并
+    # 但续行的左端应与上一行相当：右移一大截的是**独立块**（落款单位、日期），
+    # 实测附件清单行（右端 0.86）会把缩进 130px 的落款单位名并进来（2026-12-05）。
     prev_reach = prev["x1"] / page_width
     if prev_reach >= right_margin_ratio:
-        if cur["x0"] - prev["x0"] > 18 and prev_reach >= 0.92:
+        indent = cur["x0"] - prev["x0"]
+        if indent > 40:
+            return False, f"cur_far_indent({indent:.0f})"
+        if indent > 18 and prev_reach >= 0.92:
             return True, f"prev_full_right({prev_reach:.2f})"
         return True, f"prev_reaches_right({prev_reach:.2f})"
 

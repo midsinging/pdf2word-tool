@@ -8,9 +8,11 @@ OCR 引擎用进程内单例，避免每个文件重新加载模型（模型加�
 
 from __future__ import annotations
 
+import re
 import threading
 from typing import Optional
 
+import cv2
 import numpy as np
 
 from .docx_writer import write_paragraph, write_table
@@ -26,6 +28,11 @@ OCR_LINE_TOL = 14
 
 # OCR 结果统一字号，避免行高抖动触发 size_changed 误判
 OCR_FONT_SIZE = 10.5
+
+# 强弱框分档：RapidOCR 默认把 <0.5 的框丢掉，小字（序号、单字表头）就在这一档。
+# ≥0.5 强框（正文与表格都用）；0.3~0.5 弱框只用来补格子，不进正文（防噪声）。
+STRONG_SCORE = 0.5
+WEAK_SCORE = 0.3
 
 # 旋转页判定一（粗筛）：竖线明显多于横线，说明表格是横排放进竖版扫描页的
 # （实测一份旋转扫描的公文第 5 页：12 横 / 24 竖；正常页是 2 横 / 0 竖）
@@ -110,10 +117,10 @@ def estimate_photo_likelihood(pil) -> float:
     return round(float(0.6 * s_uneven + 0.4 * s_white), 3)
 
 
-def _write_paragraphs(items, doc, stats: dict, img_w: int) -> None:
-    """把一批 OCR 文本块聚行、合并成段落并写出（表格外的文字走这里）。"""
+def _paras_from_items(items, stats: dict, img_w: int):
+    """把一批 OCR 文本块聚行、合并成段落（表格外的文字走这里）。返回段落列表。"""
     if not items:
-        return
+        return []
 
     items = sorted(items, key=lambda d: (d["top"], d["x0"]))
     lines = []
@@ -164,23 +171,42 @@ def _write_paragraphs(items, doc, stats: dict, img_w: int) -> None:
             if avg < 0.5:
                 stats["ocr_low_lines"] += 1
         para["size"] = OCR_FONT_SIZE
-        write_paragraph(doc, para, stats, img_w)
-        stats["ocr_lines"] += para.get("line_count", 1)
+    return paras
 
 
 def _ocr_items(pil):
-    """跑一次 OCR，返回统一的文本块列表。"""
-    img = np.array(pil)[:, :, ::-1]
-    # 必须先取到实例再加锁：get_ocr() 内部也要拿同一把非重入锁，
-    # 在锁里调用它会自死锁（2026-12-05 实测：进程卡住直到被超时杀掉）。
+    """
+    跑 OCR，返回统一的文本块列表。每个块带 "weak" 标记。
+
+    为什么要弱框与复检：RapidOCR 会把识别置信度 <0.5 的框**静默丢弃**，
+    而窄列里的小字（汇总表序号 1~9、明细表 1~7、单字表头「乡」）恰恰都在 0.3~0.5
+    这一档（2026-12-05 实测：1→0.49、2→0.32、7→0.00、20→0.36）。
+    做法：
+      1. text_score=0 拿到全部框，不再让默认过滤把小字吃掉；
+      2. 对空文本/低分的框做 rec 复检（裁剪 + 略留边，单独识别），
+         实测能把 7→0.44、乡→0.50、2→0.50；
+      3. 分强弱：≥0.5 为强（正文、表格都用），0.3~0.5 为弱（只补空格子，不进正文）。
+
+    另外对**红章区域**单独去章再识别：公章压住的字（落款单位、日期）原样识别
+    只能读出碎片（"2026."、"月19日"），把红/品红像素置白后能整句读对
+    （"2026年10月19日" 0.89）。只在红像素连通域内做，红头（也是红字）不受影响。
+    """
+    arr = np.asarray(pil.convert("RGB"))
+    img_bgr = arr[:, :, ::-1]
     ocr = get_ocr()
     with _ocr_lock:
-        result, _ = ocr(img)
-    items = []
+        prev_score = ocr.text_score
+        ocr.text_score = 0.0  # 全量取框，过滤放到本函数里做
+        try:
+            result, _ = ocr(img_bgr)
+        finally:
+            ocr.text_score = prev_score
+
+    raw = []
     for box, text, score in result or []:
         ys = [p[1] for p in box]
         xs = [p[0] for p in box]
-        items.append(
+        raw.append(
             {
                 "text": text,
                 "score": float(score),
@@ -190,7 +216,181 @@ def _ocr_items(pil):
                 "bottom": max(ys),
             }
         )
+
+    raw = _rescan_weak_boxes(img_bgr, raw)
+    for it in raw:
+        it["text"] = _clean_edges(it["text"])
+    items = [it for it in raw if it["score"] >= WEAK_SCORE and it["text"]]
+
+    # 红章行带去章补识别（公章压住的字），结果覆盖同位置的旧块
+    items = _override_items(items, _deseam_lines(arr, items, ocr))
+
+    for it in items:
+        it["weak"] = it["score"] < STRONG_SCORE
     return items
+
+
+_JUNK_EDGE = re.compile(
+    r"^[^0-9A-Za-z一-鿿、，。；：？！（）《》“”‘’%．\-—]+|"
+    r"[^0-9A-Za-z一-鿿、，。；：？！（）《》“”‘’%．\-—]+$"
+)
+
+
+def _clean_edges(text: str) -> str:
+    """
+    去掉首尾的识别杂点（'#品'→'品'、'.邢台市'→'邢台市'、'UV'→''）。
+
+    只清首尾、只清"既不是汉字也不是数字/字母"的字符，所以不会伤到
+    '2026年10月19日' 这种带数字的正常内容。
+    """
+    prev = None
+    while prev != text:
+        prev = text
+        text = _JUNK_EDGE.sub("", text).strip()
+    return text
+
+
+def _rescan_weak_boxes(img_bgr, raw):
+    """对空文本/低分的框做 rec 复检（裁剪 + 留边），把识别分提上来。"""
+    todo = [
+        it
+        for it in raw
+        if (not it["text"].strip()) or it["score"] < STRONG_SCORE
+    ]
+    if not todo:
+        return raw
+    crops = []
+    for it in todo:
+        x0 = max(int(it["x0"]) - 2, 0)
+        x1 = int(it["x1"]) + 2
+        y0 = max(int(it["top"]) - 2, 0)
+        y1 = int(it["bottom"]) + 2
+        crop = img_bgr[y0:y1, x0:x1]
+        if crop.size and crop.shape[0] >= 6:
+            crops.append(crop)
+        else:
+            crops.append(None)
+    live = [(i, c) for i, c in zip(todo, crops) if c is not None]
+    if not live:
+        return raw
+    ocr = get_ocr()
+    with _ocr_lock:
+        batch, _, _ = ocr.text_cls([c for _, c in live])
+        recs, _ = ocr.text_recognizer(batch)
+    for (it, _), (text, score) in zip(live, recs):
+        text, score = str(text).strip(), float(score)
+        if text and (score >= it["score"] or len(text) > len(it["text"])):
+            it["text"], it["score"] = text, score
+    return raw
+
+
+def _deseam(arr_rgb):
+    """红/品红像素（公章、红头线）置白，黑字保留。"""
+    a = arr_rgb.astype(np.int16)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    red = (r - np.maximum(g, b) > 25) & (r > 90)
+    out = arr_rgb.copy()
+    out[red] = [255, 255, 255]
+    return out, red
+
+
+def _deseam_lines(arr_rgb, items, ocr):
+    """
+    对"被红章压住的文本行组"去章补识别，返回文本块。
+
+    为什么按行组而不是红像素连通域：红圈弧线被黑字切断成好几块，连通域只盖住半行，
+    识别出来是碎片（实测「茶环境象」）。为什么行要聚成组：**裁剪太小读不出整句** ——
+    单行行带（317×103）只能读出「2026」「19 日」碎块，上下扩到 562×300 就整句读对
+    （「邢台市生态环境保护委员会办公室」0.91、「2026年10月19日」0.91）。
+
+    不整页去章：红头本身就是红字，整页去章会把红头抹掉。
+    阈值 0.7：章上弧形刻字会被读成碎片（「花环境象」0.55），高阈值挡住。
+    """
+    cleaned, red = _deseam(arr_rgb)
+    if not red.any() or not items:
+        return []
+    h, w = red.shape
+
+    lines = []
+    for it in sorted(items, key=lambda d: d["top"]):
+        for ln in lines:
+            if abs(ln[-1]["top"] - it["top"]) <= OCR_LINE_TOL:
+                ln.append(it)
+                break
+        else:
+            lines.append([it])
+
+    hits = []  # 被红章压住的行
+    for ln in lines:
+        y0 = min(i["top"] for i in ln)
+        y1 = max(i["bottom"] for i in ln)
+        band = red[int(y0):int(y1), :]
+        if band.size and float(band.mean()) >= 0.002:
+            hits.append([y0, y1, ln])
+    groups = []  # 相邻行并成组（间距 100px 内）
+    for y0, y1, ln in hits:
+        if groups and y0 - groups[-1][1] <= 100:
+            groups[-1][1] = max(groups[-1][1], y1)
+            groups[-1][2].extend(ln)
+        else:
+            groups.append([y0, y1, list(ln)])
+
+    out = []
+    for gy0, gy1, members in groups:
+        y0i = max(int(gy0) - 80, 0)
+        y1i = min(int(gy1) + 30, h)
+        band = red[y0i:y1i, :]
+        red_xs = np.where(band.any(axis=0))[0] if band.size else np.array([0])
+        lx0 = min(min(i["x0"] for i in members), float(red_xs[0]))
+        lx1 = max(max(i["x1"] for i in members), float(red_xs[-1]))
+        x0 = max(int(lx0) - 40, 0)
+        x1 = min(int(lx1) + 40, w)
+        crop = cleaned[y0i:y1i, x0:x1]
+        if crop.size == 0:
+            continue
+        with _ocr_lock:
+            result, _ = ocr(crop[:, :, ::-1])
+        for box, text, score in result or []:
+            text, score = _clean_edges(str(text)), float(score)
+            if not text or score < 0.7:
+                continue
+            ys = [p[1] for p in box]
+            xs = [p[0] for p in box]
+            out.append(
+                {
+                    "text": text,
+                    "score": score,
+                    "x0": x0 + min(xs),
+                    "x1": x0 + max(xs),
+                    "top": y0i + min(ys),
+                    "bottom": y0i + max(ys),
+                }
+            )
+    return out
+
+
+def _override_items(base, extra):
+    """
+    把补识别出的块并进来：同位置一律以补识别结果为准。
+
+    为什么不是"留字多的"：原样识别的块常常是带错字的残缺长串
+    （「邢台市生态境保护委宽会办公室」13 字），补识别的是干净短句 ——
+    比长度会把错的留下。补识别只发生在红章行带，可信度更高。
+    """
+    out = list(base)
+    for it in sorted(extra, key=lambda d: -len(d["text"])):
+        out = [cur for cur in out if _overlap_ratio(it, cur) <= 0.4]
+        out.append(it)
+    return out
+
+
+def _overlap_ratio(a, b) -> float:
+    ix = max(0.0, min(a["x1"], b["x1"]) - max(a["x0"], b["x0"]))
+    iy = max(0.0, min(a["bottom"], b["bottom"]) - max(a["top"], b["top"]))
+    inter = ix * iy
+    area_a = max((a["x1"] - a["x0"]) * (a["bottom"] - a["top"]), 1.0)
+    area_b = max((b["x1"] - b["x0"]) * (b["bottom"] - b["top"]), 1.0)
+    return inter / min(area_a, area_b)
 
 
 def _probe_angle(pil) -> int:
@@ -368,6 +568,75 @@ def read_scanned_page(pdf_doc, page_idx: int, stats: Optional[dict] = None):
     return pil, items, angle
 
 
+def _cell_ocr(crop_pil) -> str:
+    """
+    单格补识别：小裁剪放大 3 倍再识别，专治整页检测漏掉的小字/淡字。
+
+    实测某明细表的序号「1」只有 43 个墨点：整页检测连框都不给，
+    裁出来 1 倍识别 0.27、放大 3 倍 0.47 —— 所以小裁剪一律先放大。
+    大裁剪（合并区）不放大：大图上下文多，整块识别更准。
+    接受线 0.3，读不出就留空，不硬凑。
+    """
+    img = np.asarray(crop_pil.convert("RGB"))
+    if img.size == 0 or min(img.shape[:2]) < 8:
+        return ""
+    if min(img.shape[:2]) < 80:
+        img = cv2.resize(img, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    ocr = get_ocr()
+    with _ocr_lock:
+        prev = ocr.text_score
+        ocr.text_score = 0.0
+        try:
+            result, _ = ocr(img[:, :, ::-1])
+        finally:
+            ocr.text_score = prev
+    parts = []
+    for box, text, score in result or []:
+        text = _clean_edges(str(text))
+        if text and float(score) >= 0.3:
+            parts.append((min(p[1] for p in box), min(p[0] for p in box), text))
+    parts.sort()
+    return "".join(p[2] for p in parts)
+
+
+def scan_page_items(pil, items, stats: dict) -> list:
+    """
+    一页扫描件 -> 有序内容流（段落 / 表格），Word 与 Excel 共用。
+
+    顺序：表格上方的段落 -> 表 -> 表格下方的段落。弱框（小字）只进表格，
+    不进正文 —— 正文宁缺毋滥。
+    """
+    img_w, _ = pil.size
+    strong = [d for d in items if not d.get("weak")]
+
+    # 先试表格重建（一期只支持带框表格）。失败不报错，退回文字行输出，
+    # 但把原因记下来，汇总时告诉用户"这页有表但没重建"。
+    table = rebuild_table(pil, items, cell_ocr=_cell_ocr)
+    if table.ok:
+        stats["scan_tables"] += 1
+        stats["scan_table_cells"] += table.grid.rows * table.grid.cols
+        top, bottom = table.grid.bbox[1], table.grid.bbox[3]
+
+        def _wrap(ps):
+            return [{"kind": "para", "para": p, "y": p["top"]} for p in ps]
+
+        out = []
+        out.extend(_wrap(_paras_from_items([d for d in strong if d["bottom"] < top - 2], stats, img_w)))
+        out.append(
+            {"kind": "table", "rows": table.rows, "merges": table.merges, "y": top}
+        )
+        out.extend(_wrap(_paras_from_items([d for d in strong if d["top"] > bottom + 2], stats, img_w)))
+        return out
+
+    if table.likely:
+        key = table.reason.split("(")[0]
+        stats["scan_table_failed"][key] = stats["scan_table_failed"].get(key, 0) + 1
+    return [
+        {"kind": "para", "para": p, "y": p["top"]}
+        for p in _paras_from_items(strong, stats, img_w)
+    ]
+
+
 def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict) -> None:
     """OCR 并转换一页扫描件。"""
     pil, items, _angle = read_scanned_page(pdf_doc, page_idx, stats)
@@ -377,20 +646,9 @@ def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict) -> None:
         return
 
     img_w, _ = pil.size
-
-    # 先试表格重建（一期只支持带框表格）。失败不报错，退回文字行输出，
-    # 但把原因记下来，汇总时告诉用户"这页有表但没重建"。
-    table = rebuild_table(pil, items)
-    if table.ok:
-        stats["scan_tables"] += 1
-        stats["scan_table_cells"] += table.grid.rows * table.grid.cols
-        top, bottom = table.grid.bbox[1], table.grid.bbox[3]
-        _write_paragraphs([d for d in items if d["bottom"] < top - 2], doc, stats, img_w)
-        write_table(doc, table.rows, stats)
-        _write_paragraphs([d for d in items if d["top"] > bottom + 2], doc, stats, img_w)
-        return
-
-    if table.likely:
-        key = table.reason.split("(")[0]
-        stats["scan_table_failed"][key] = stats["scan_table_failed"].get(key, 0) + 1
-    _write_paragraphs(items, doc, stats, img_w)
+    for item in scan_page_items(pil, items, stats):
+        if item["kind"] == "para":
+            write_paragraph(doc, item["para"], stats, img_w)
+            stats["ocr_lines"] += item["para"].get("line_count", 1)
+        else:
+            write_table(doc, item["rows"], stats, merges=item.get("merges"))

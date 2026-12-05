@@ -105,7 +105,7 @@ def _scan_table_messages(stats: dict) -> List[str]:
     if rebuilt:
         messages.append(
             f"已把 {rebuilt} 张扫描件表格重建为 Word 表格（共 {cells} 个格子）；"
-            "合并单元格不会还原，跨行内容请核对。"
+            "合并单元格已按线缺失还原，表头与跨行内容请核对。"
         )
     if failed:
         total = sum(failed.values())
@@ -212,10 +212,10 @@ def build_xlsx_hints(stats: dict) -> Hints:
     messages: List[str] = []
 
     if sheets:
-        head = f"已导出 {tables} 张表、{rows} 行数据到 {sheets} 个工作表"
+        head = f"已把正文与 {tables} 张表按原文顺序导出到同一张工作表（共 {rows} 行）"
         if merged:
             head += f"，其中 {merged} 处跨页续表已合并（重复表头已去掉）"
-        messages.append(head + "。工作表按页码命名，可对照原件。")
+        messages.append(head + "。红头、标题、落款也在表内，可对照原件核对。")
 
     ambiguous = stats.get("ambiguous_continuations", 0) or 0
     if ambiguous:
@@ -243,8 +243,8 @@ def build_xlsx_hints(stats: dict) -> Hints:
             )
         if scan_tables:
             messages.append(
-                f"其中 {scan_tables} 张表是从扫描件图像里重建的，合并单元格不会还原，"
-                "跨行跨列的内容会落在单格里。"
+                f"其中 {scan_tables} 张表是从扫描件图像里重建的（合并单元格已还原），"
+                "跨行跨列的内容请核对。"
             )
         if failed:
             detail = "、".join(
@@ -255,14 +255,13 @@ def build_xlsx_hints(stats: dict) -> Hints:
                 f"另有 {failed_total} 页疑似表格未能重建（{detail}），这些页的内容没有导出到 Excel。"
             )
 
-    # Excel 只装表格。页内还有正文时，用户看到的结果里没有任何痕迹能让他知道
-    # "同一页上那段通知正文没进来" —— 必须明说，否则甲方拿这份表去汇总，
-    # 容易漏掉口径说明（"以上数据不含某某项"这类话通常就在表格上下）。
+    # 正文与表格混排的页：内容现在都会导出（照 WPS），提示从"没导出"改成
+    # "按原文顺序一并导出" —— 用户最关心的就是"我那段正文/落款进没进表"。
     mixed = stats.get("mixed_pages", 0) or 0
     if mixed and tables:
         messages.append(
-            f"其中 {mixed} 页除表格外还有正文或标题，这些文字没有导出到 Excel"
-            "（本功能只导表格）。需要全文请用「PDF 转 Word」。"
+            f"其中 {mixed} 页是正文与表格混排，已按原文顺序一并导出"
+            "（正文在表格前后，找起来直观）。"
         )
 
     # 扫描件"疑似有表但没重建出来"的页，上面已经单独解释过一次。
@@ -271,8 +270,7 @@ def build_xlsx_hints(stats: dict) -> Hints:
     bare_pages = max(no_table_pages - failed_total, 0)
     if bare_pages and tables:
         messages.append(
-            f"另有 {bare_pages} 页没有识别到表格，这些页的内容没有导出到 Excel；"
-            "需要这些页的正文请用「PDF 转 Word」。"
+            f"另有 {bare_pages} 页没有识别到表格，这些页的正文已按文字形式导出。"
         )
 
     long_cells = stats.get("long_cells", 0) or 0

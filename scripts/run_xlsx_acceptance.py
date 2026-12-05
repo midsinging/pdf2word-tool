@@ -50,30 +50,30 @@ CASES = [
         "id": "xlsx_cross_page_merge",
         "sample": "cross_page_table_header",
         "category": "跨页表格",
-        "check": "两页重复表头合成一个工作表，表头只留一行，45 行数据不丢",
-        "expect": {"sheets": 1, "rows": 46, "cols": 8, "data_rows": 45, "merged": 1},
+        "check": "两页重复表头合成一张表（在全文工作表里占一段），表头只留一行，45 行数据不丢",
+        "expect": {"blocks": 1, "block_rows": 46, "block_cols": 8, "data_rows": 45, "merged": 1},
     },
     {
         "id": "xlsx_cross_page_no_header",
         "sample": "cross_page_table_plain",
         "category": "跨页表格",
-        "check": "续页没印表头时不猜，保持两个工作表（内容一行不丢）",
-        "expect": {"sheets": 2, "merged": 0, "total_rows": 46},
+        "check": "续页没印表头时不猜，保持两张表（内容一行不丢）",
+        "expect": {"blocks": 2, "data_rows": 44, "merged": 0},
     },
     {
         "id": "xlsx_text_no_merge_flag",
         "sample": "cross_page_table_header",
         "category": "跨页表格",
-        "check": "--no-merge 时回到两个工作表，方便逐页核对",
+        "check": "--no-merge 时两张表依次排在工作表里，方便逐页核对",
         "merge": False,
-        "expect": {"sheets": 2, "merged": 0},
+        "expect": {"blocks": 2, "merged": 0},
     },
     {
         "id": "xlsx_scan_bordered",
         "sample": "scan_table_bordered",
         "category": "扫描件表格",
         "check": "扫描件带框表格重建后导出 29 行 × 8 列，表头含『序号』",
-        "expect": {"sheets": 1, "rows": 29, "cols": 8, "header_has": "序号", "scan_tables": 1},
+        "expect": {"blocks": 1, "block_rows": 29, "block_cols": 8, "header_has": "序号", "scan_tables": 1},
     },
     {
         "id": "xlsx_scan_skewed",
@@ -116,16 +116,16 @@ CASES = [
         "id": "xlsx_mixed_text_table",
         "sample": "mixed_text_table",
         "category": "正文表格混排",
-        # 这是「转 Excel 只导表格」的主验收：同一页上表格上下的正文、标题、
-        # 表说明、落款，一个字都不许出现在工作簿里。
-        "check": "只导表格：1 张表 6 行 4 列，同页正文/标题/落款一个字都不进工作簿",
+        # 2026-12-05 起产品口径改为**全文导出**（照 WPS）：正文、标题、落款
+        # 与表格都进同一张工作表。这里锁住"一个字都不许丢"：
+        # 正文里的口径说明通常就在表格上下，漏了用户汇总就会算错。
+        "check": "全文导出：正文/标题/落款与 1 张表（6 行 4 列）都在，按原文顺序",
         "expect": {
-            "sheets": 1,
-            "rows": 6,
-            "cols": 4,
-            "data_rows": 5,
+            "blocks": 1,
+            "block_rows": 6,
+            "block_cols": 4,
             "header_has": "单位名称",
-            "no_prose": ["各部门", "特此通知", "综合科", "台账报送情况", "关于做好", "确认后报送"],
+            "prose_has": ["各部门", "特此通知", "综合科", "台账报送情况", "关于做好", "确认后报送"],
         },
     },
     {
@@ -141,8 +141,8 @@ CASES = [
         "category": "真实排版",
         # 2026-12-05 改：这份公文有两张横排附件表（汇总表 + 明细表），都在第 5、6 页。
         # 旧版本只转正第 5 页、只认出 1 张表 —— 判据当时按 1 张写，等于把 bug 当成了预期。
-        "check": "两页都转正、两张表都重建（汇总表 23×11 / 明细表 8×20）并各占一个工作表",
-        "expect": {"ok": True, "min_sheets": 2, "min_cols": 8, "scan_tables": 2},
+        "check": "两页都转正、两张表都重建（汇总表 23×11 / 明细表 8×20）并都在工作表里",
+        "expect": {"ok": True, "blocks": 2, "min_block_cols": 8, "scan_tables": 2},
     },
 ]
 
@@ -156,23 +156,44 @@ def _resolve(path: str) -> str:
     return path if os.path.isabs(path) else os.path.join(ROOT, path)
 
 
-def _read_first_sheet(path: str) -> dict:
+def _read_sheet(path: str) -> dict:
+    """读单 Sheet 全文工作簿，并切出「表块」（前后被空行隔开、多列有值的段）。"""
     wb = openpyxl.load_workbook(path)
     ws = wb.worksheets[0]
-    header = [
-        ("" if c.value is None else str(c.value)).strip()
-        for c in ws[1]
-    ]
+    blocks = []
+    seg = []
+
+    def _flush():
+        if not seg:
+            return
+        multi = [
+            r for r in seg
+            if sum(1 for c in r if c.value is not None) >= 2
+        ]
+        if not multi:
+            return  # 纯正文段，不是表
+        cols = max(
+            (max((c.column for c in r if c.value is not None), default=0) for r in seg),
+            default=0,
+        )
+        header = [("" if c.value is None else str(c.value)).strip() for c in seg[0]]
+        blocks.append({"rows": len(seg), "cols": cols, "header": header, "start": seg[0][0].row})
+
+    for row in ws.iter_rows():
+        if all(c.value is None for c in row):
+            _flush()
+            seg = []
+        else:
+            seg.append(row)
+    _flush()
+
     return {
         "sheets": len(wb.sheetnames),
         "sheet_names": wb.sheetnames,
         "rows": ws.max_row,
         "cols": ws.max_column,
-        "header": header,
-        "first_cell": None if ws["A2"].value is None else ws["A2"].value,
-        "first_cell_type": ws["A2"].data_type,
-        "freeze": ws.freeze_panes,
-        "filter": ws.auto_filter.ref,
+        "blocks": blocks,
+        "block_count": len(blocks),
     }
 
 
@@ -239,7 +260,7 @@ def run_case(case: dict, samples: dict) -> dict:
         return item
 
     item["seconds"] = round(time.time() - t0, 2)
-    sheet = _read_first_sheet(stats["output"])
+    sheet = _read_sheet(stats["output"])
     item["got"] = {
         "sheets": stats["sheets"],
         "tables": stats["tables"],
@@ -248,7 +269,11 @@ def run_case(case: dict, samples: dict) -> dict:
         "cols": stats["cols"],
         "merged_tables": stats["merged_tables"],
         "scan_tables": stats["scan_tables"],
-        "first_sheet": sheet,
+        "sheet": {k: sheet[k] for k in ("sheets", "rows", "cols", "block_count")},
+        "blocks": [
+            {"rows": b["rows"], "cols": b["cols"], "header": b["header"][:4]}
+            for b in sheet["blocks"]
+        ],
     }
     item["output"] = os.path.relpath(stats["output"], ROOT)
     item["hints"] = stats["hints"]["messages"]
@@ -260,8 +285,8 @@ def run_case(case: dict, samples: dict) -> dict:
     if expect.get("manual"):
         item.update(
             {
-                "value": f"{stats['sheets']} 个工作表 / {stats['tables']} 张表 / "
-                         f"{stats['data_rows']} 行 / 首个工作表 {sheet['rows']}×{sheet['cols']}",
+                "value": f"{stats['tables']} 张表 / {stats['data_rows']} 行 / "
+                         f"工作表 {sheet['rows']}×{sheet['cols']} / 表块 {sheet['block_count']} 个",
                 "passed": None,
                 "needs_manual": True,
             }
@@ -269,44 +294,44 @@ def run_case(case: dict, samples: dict) -> dict:
         return item
 
     failures = []
-    if expect.get("ok") and stats["sheets"] < 1:
-        failures.append("没有工作表")
-    if "sheets" in expect and stats["sheets"] != expect["sheets"]:
-        failures.append(f"工作表数 {stats['sheets']} != {expect['sheets']}")
-    if "min_sheets" in expect and stats["sheets"] < expect["min_sheets"]:
-        failures.append(f"工作表数不足 {expect['min_sheets']}")
-    if "rows" in expect and sheet["rows"] != expect["rows"]:
-        failures.append(f"首个工作表行数 {sheet['rows']} != {expect['rows']}")
-    if "cols" in expect and sheet["cols"] != expect["cols"]:
-        failures.append(f"列数 {sheet['cols']} != {expect['cols']}")
-    if "min_cols" in expect and sheet["cols"] < expect["min_cols"]:
-        failures.append(f"列数不足 {expect['min_cols']}")
+    blocks = sheet["blocks"]
+
+    if expect.get("ok") and not blocks:
+        failures.append("工作表里没有表块")
+    if "blocks" in expect and len(blocks) != expect["blocks"]:
+        failures.append(f"表块数 {len(blocks)} != {expect['blocks']}")
+    if "block_rows" in expect:
+        got = blocks[0]["rows"] if blocks else 0
+        if got != expect["block_rows"]:
+            failures.append(f"首表行数 {got} != {expect['block_rows']}")
+    if "block_cols" in expect:
+        got = blocks[0]["cols"] if blocks else 0
+        if got != expect["block_cols"]:
+            failures.append(f"首表列数 {got} != {expect['block_cols']}")
+    if "min_block_cols" in expect:
+        got = min((b["cols"] for b in blocks), default=0)
+        if got < expect["min_block_cols"]:
+            failures.append(f"最窄表块列数 {got} < {expect['min_block_cols']}")
     if "data_rows" in expect and stats["data_rows"] != expect["data_rows"]:
         failures.append(f"数据行 {stats['data_rows']} != {expect['data_rows']}")
     if "merged" in expect and stats["merged_tables"] != expect["merged"]:
         failures.append(f"合并数 {stats['merged_tables']} != {expect['merged']}")
     if "scan_tables" in expect and stats["scan_tables"] != expect["scan_tables"]:
         failures.append(f"扫描件表格 {stats['scan_tables']} != {expect['scan_tables']}")
-    if "total_rows" in expect and stats["rows"] != expect["total_rows"]:
-        failures.append(f"总行数 {stats['rows']} != {expect['total_rows']}")
-    if "header_has" in expect and not any(expect["header_has"] in h for h in sheet["header"]):
-        failures.append(f"表头里找不到『{expect['header_has']}』")
-    if "no_prose" in expect:
+    if "header_has" in expect:
+        wanted = expect["header_has"]
+        if not any(wanted in h for b in blocks for h in b["header"]):
+            failures.append(f"表头里找不到『{wanted}』")
+    if "prose_has" in expect:
         joined = _all_cell_text(stats["output"])
-        leaked = [kw for kw in expect["no_prose"] if kw in joined]
-        if leaked:
-            failures.append(f"正文混进了工作簿：{'、'.join(leaked)}")
-
-    # 所有样本都该满足的硬要求：表头冻结 + 前导零不丢
-    if sheet["freeze"] != "A2":
-        failures.append("表头未冻结")
-    if sheet["first_cell_type"] == "n" and str(sheet["first_cell"]).startswith("0"):
-        failures.append("前导零被转成了数字")
+        missing = [kw for kw in expect["prose_has"] if kw not in joined]
+        if missing:
+            failures.append(f"正文缺失（全文导出不许丢）：{'、'.join(missing)}")
 
     item["failures"] = failures
     item["value"] = (
-        f"{stats['sheets']} 个工作表 / {stats['data_rows']} 行 / "
-        f"{sheet['rows']}×{sheet['cols']}"
+        f"工作表 {sheet['rows']}×{sheet['cols']} / 表块 {len(blocks)} 个 / "
+        f"{stats['data_rows']} 数据行"
         + (f"；问题：{'；'.join(failures)}" if failures else "")
     )
     item["passed"] = not failures

@@ -265,28 +265,38 @@ class ConvertTest(unittest.TestCase):
         pdf = _make_pdf(os.path.join(self.tmp, "one.pdf"), [[[HEADER] + _rows(1, 4)]])
         stats = convert(pdf, self._out())
         self.assertEqual(stats["tables"], 1)
-        self.assertEqual(stats["sheets"], 1)
-        self.assertEqual(stats["rows"], 5)
+        self.assertEqual(stats["sheets"], 1)  # 全文一张工作表（照 WPS）
         self.assertEqual(stats["data_rows"], 4)
         self.assertEqual(stats["cols"], 4)
-        self.assertEqual(stats["sheet_titles"], ["第01页-表1"])
+        self.assertEqual(stats["sheet_titles"], ["全文"])
         self.assertTrue(os.path.exists(stats["output"]))
 
         wb = openpyxl.load_workbook(stats["output"])
         ws = wb.worksheets[0]
-        self.assertEqual([c.value for c in ws[1]], HEADER)
-        self.assertEqual(ws["A2"].value, "01")  # 前导零保住了
-        self.assertEqual(ws.freeze_panes, "A2")
+        # 表格前面还有页面标题等文字，所以表头不一定在第 1 行 —— 找到它
+        header_row = next(
+            r for r in range(1, ws.max_row + 1) if ws.cell(row=r, column=1).value == "序号"
+        )
+        self.assertEqual(
+            [ws.cell(row=header_row, column=c).value for c in range(1, 5)], HEADER
+        )
+        self.assertEqual(ws.cell(row=header_row + 1, column=1).value, "01")  # 前导零保住了
 
-    def test_two_tables_one_page_two_sheets(self):
+    def test_two_tables_one_page_one_sheet(self):
+        """同页两张表：都在同一张工作表里（全文一张表，不再一表一 Sheet）。"""
         data_a = [HEADER] + _rows(1, 3)
         data_b = [["项目", "数量"], ["合计", "12"]]
         pdf = _make_pdf(os.path.join(self.tmp, "two.pdf"), [[data_a, data_b]])
         stats = convert(pdf, self._out())
         self.assertEqual(stats["tables"], 2)
-        self.assertEqual(stats["sheets"], 2)
-        names = _sheet_names(stats["output"])
-        self.assertEqual(names, ["第01页-表1", "第01页-表2"])
+        self.assertEqual(stats["sheets"], 1)
+        self.assertEqual(_sheet_names(stats["output"]), ["全文"])
+        wb = openpyxl.load_workbook(stats["output"])
+        joined = " ".join(
+            str(c.value) for row in wb.worksheets[0].iter_rows() for c in row if c.value is not None
+        )
+        self.assertIn("单位名称", joined)
+        self.assertIn("合计", joined)
 
     def test_cross_page_repeated_header_merges_to_one_sheet(self):
         pdf = _make_pdf(
@@ -298,13 +308,13 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(stats["merged_tables"], 1)
         self.assertEqual(stats["tables"], 1)
         self.assertEqual(stats["data_rows"], 9)
-        self.assertEqual(stats["sheet_titles"], ["第01-02页-表1"])
+        self.assertEqual(stats["sheet_titles"], ["全文"])
         self.assertIn("合并", " ".join(stats["hints"]["messages"]))
 
         wb = openpyxl.load_workbook(stats["output"])
         ws = wb.worksheets[0]
-        self.assertEqual(ws.max_row, 10)  # 1 表头 + 9 数据
-        self.assertEqual(ws["A10"].value, "09")
+        values = [ws.cell(row=r, column=1).value for r in range(1, ws.max_row + 1)]
+        self.assertIn("09", values)  # 9 行数据一行不丢
 
     def test_merge_can_be_disabled(self):
         pdf = _make_pdf(
@@ -314,7 +324,7 @@ class ConvertTest(unittest.TestCase):
         stats = convert(pdf, self._out(), merge=False)
         self.assertEqual(stats["tables"], 2)
         self.assertEqual(stats["merged_tables"], 0)
-        self.assertEqual(stats["sheet_titles"], ["第01页-表1", "第02页-表1"])
+        self.assertEqual(stats["sheet_titles"], ["全文"])  # 不合并也是一张表，两张表依次排
 
     def test_headerless_continuation_stays_separate(self):
         # 续页每行都填了备注，否则全空的列会被 clean_table 删掉，列数就对不上了
@@ -369,7 +379,7 @@ class ConvertTest(unittest.TestCase):
         stats = convert(pdf, self._out(), max_pages=1)
         self.assertEqual(stats["pages"], 1)
         self.assertEqual(stats["tables"], 1)
-        self.assertEqual(stats["sheet_titles"], ["第01页-表1"])
+        self.assertEqual(stats["sheet_titles"], ["全文"])
 
     def test_cancel_raises_and_writes_nothing(self):
         pdf = _make_pdf(os.path.join(self.tmp, "cancel.pdf"), [[[HEADER] + _rows(1, 3)]])
@@ -415,11 +425,11 @@ PROSE = [
 
 class MixedContentTest(unittest.TestCase):
     """
-    Excel 只装表格：同一页上的正文、标题、表说明、落款，一个字都不许进工作簿。
+    全文导出（2026-12-05 起的产品口径，照 WPS）：红头、标题、正文、落款与表格
+    都进同一张工作表，按原文顺序混排。
 
-    这是功能定位（不是缺陷），也是一条必须锁住的行为 —— 哪天取表逻辑被改动、
-    把正文顺带装了进去，用户就会拿到一张"表格里掺着通知正文"的怪文件：
-    列对不上、筛选没意义，而人还未必立刻发现。
+    这条锁住的是"一个字都不许丢" —— 正文里的口径说明（"以上数据不含某某项"）
+    通常就在表格上下，漏了它，用户拿这份 Excel 去汇总就会算错。
     """
 
     def setUp(self):
@@ -432,7 +442,8 @@ class MixedContentTest(unittest.TestCase):
     def _out(self):
         return os.path.join(self.tmp, "mix.xlsx")
 
-    def test_only_table_cells_exported(self):
+    def test_full_content_exported(self):
+        """正文、落款、表格一个字都不许丢，全部在同一张工作表里。"""
         pdf = _make_mixed_pdf(
             os.path.join(self.tmp, "mix.pdf"), [HEADER] + _rows(1, 5), PROSE
         )
@@ -441,33 +452,34 @@ class MixedContentTest(unittest.TestCase):
         wb = openpyxl.load_workbook(stats["output"])
         self.assertEqual(len(wb.worksheets), 1)
         ws = wb.worksheets[0]
-        # 只有表头 + 5 行数据，4 列；正文一行都没挤进来
-        self.assertEqual((ws.max_row, ws.max_column), (6, 4))
 
         cells = [str(c.value) for row in ws.iter_rows() for c in row if c.value is not None]
         joined = " ".join(cells)
-        for kw in ("各部门", "特此通知", "综合科", "台账报送情况", "关于做好"):
-            self.assertNotIn(kw, joined, f"正文「{kw}」不该出现在 Excel 里")
-        # 反过来：表格内容不能因为过滤而丢
+        for kw in ("各部门", "特此通知", "综合科"):
+            self.assertIn(kw, joined, f"正文「{kw}」必须出现在 Excel 里（全文导出）")
+        # 表格内容同样在
         self.assertIn("单位名称", cells)
         self.assertIn("单位03", cells)
+        # 顺序：正文在表格之前（按原文顺序）
+        first_prose = min(i for i, c in enumerate(cells) if "各部门" in c)
+        first_table = min(i for i, c in enumerate(cells) if c == "单位名称")
+        self.assertLess(first_prose, first_table)
 
     def test_mixed_page_is_reported(self):
-        """导了表、但也扔了正文，必须告诉用户扔了 —— 不然他以为这本 Excel 是全文。"""
+        """正文与表格同页时要点名"混排、已一并导出"，用户最关心正文进没进表。"""
         pdf = _make_mixed_pdf(
             os.path.join(self.tmp, "mix2.pdf"), [HEADER] + _rows(1, 3), PROSE
         )
         stats = convert(pdf, self._out())
         self.assertEqual(stats["mixed_pages"], 1)
-        self.assertGreaterEqual(stats["dropped_chars"], 30)
-        self.assertIn("正文或标题", " ".join(stats["hints"]["messages"]))
+        self.assertIn("混排", " ".join(stats["hints"]["messages"]))
 
     def test_table_only_page_not_flagged(self):
-        """纯表格页不许报"有正文没导"：页面上那点标题页码不够格。"""
+        """纯表格页不许报"混排"：页面上那点标题页码不够格。"""
         pdf = _make_pdf(os.path.join(self.tmp, "pure.pdf"), [[[HEADER] + _rows(1, 5)]])
         stats = convert(pdf, self._out())
         self.assertEqual(stats["mixed_pages"], 0)
-        self.assertNotIn("正文或标题", " ".join(stats["hints"]["messages"]))
+        self.assertNotIn("混排", " ".join(stats["hints"]["messages"]))
 
 
 class ProseOnlyTest(unittest.TestCase):

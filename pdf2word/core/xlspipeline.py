@@ -33,11 +33,9 @@ from ..infra.limits import MAX_FILE_BYTES, MAX_PAGES
 from ..infra.naming import resolve_before_save
 from ..infra.probe import probe
 from .hints import build_xlsx_hints
-from .layout import find_tables_robust, fix_table
-from .scan_table import rebuild_table
-from .scanpage import estimate_photo_likelihood, read_scanned_page
-from .textpage import is_scanned_page
-from .xlsx_writer import MAX_CELL_CHARS, finalize, new_workbook, save, write_sheet
+from .scanpage import estimate_photo_likelihood, read_scanned_page, scan_page_items
+from .textpage import is_scanned_page, text_page_items
+from .xlsx_writer import MAX_CELL_CHARS, finalize, new_workbook, save, write_document_sheet
 
 ProgressCallback = Callable[[int, int, str], None]
 CancelCheck = Callable[[], bool]
@@ -45,15 +43,15 @@ CancelCheck = Callable[[], bool]
 SOURCE_TEXT = "text"
 SOURCE_SCAN = "scan"
 
-# 表格框外的字符数达到这个量，才算"这页除了表还有正文"，要明确告诉用户没导。
+# 表格框外的字符数达到这个量，才算"这页是正文与表格混排"（只作提示，内容都会导出）。
 #
 # 定 30 是实测出来的，不是拍的：
 #   - 纯表格页的框外文字是标题 + 页码，实测 12 字/页（跨页样本两页 25 字）、
-#     扫描纯表格页 14 字；按 8 字判会把每一份纯表格文档都报成"有正文没导"，
+#     扫描纯表格页 14 字；按 8 字判会把每一份纯表格文档都报成"混排"，
 #     提示一旦变成每份文件都出现，用户就再也不看了。
 #   - 真有正文的页：混排样本 202 字/页，一段通知正文至少三四十字，30 字拦得住。
 # 按页判断（每页各自比阈值），不是全文档累计 —— 否则十页各 25 字的纯表格件会被合计误判。
-DROPPED_TEXT_MIN = 30
+MIXED_TEXT_MIN = 30
 
 
 @dataclass
@@ -71,6 +69,9 @@ class TableBlock:
     # 默认都为 True，等价于"单页只有这一张表"，直接构造 TableBlock 的测试不受影响。
     first_in_page: bool = True
     last_in_page: bool = True
+    # 合并单元格矩形 (r1,c1,r2,c2)，扫描件表格从线缺失推断而来；
+    # 跨页续表合并后只保留首表的（续表的行接在下面，矩形不再对应）。
+    merges: Optional[List[tuple]] = None
 
     @property
     def n_cols(self) -> int:
@@ -100,11 +101,22 @@ def new_stats() -> dict:
         "scanned_pages": 0,
         "pages_without_table": 0,
         "mixed_pages": 0,
-        "dropped_chars": 0,
+        "paragraphs": 0,
         "text_tables": 0,
         "scan_tables": 0,
+        "scan_table_cells": 0,
         "scan_table_failed": {},
         "rotated_pages": 0,
+        # 下面这些是共享解析层（text_page_items / scan_page_items）会写的键，
+        # 漐一个就是 KeyError —— 新统计键必须同步 new_stats / 消费端两处
+        "table_fixes": [],
+        "table_titles_recovered": 0,
+        "table_strategy": None,
+        "table_fill_rate": None,
+        "tables_rejected": {},
+        "merge_decisions": [],
+        "ocr_low_lines": 0,
+        "two_column_pages": 0,
         "tables": 0,
         "merged_tables": 0,
         "ambiguous_continuations": 0,
@@ -131,107 +143,89 @@ def _finalize_stats(stats: dict, seconds: float) -> dict:
     if photos:
         stats["photo_avg"] = round(sum(photos) / len(photos), 3)
     stats["scan_table_failed"] = dict(stats.get("scan_table_failed") or {})
+    decisions = stats.pop("merge_decisions", [])
+    stats["merge_yes"] = sum(1 for d in decisions if d[2])
+    stats["merge_no"] = sum(1 for d in decisions if not d[2])
     return stats
 
 
-# ---------------------------------------------------------------- 取表
+# ---------------------------------------------------------------- 取内容流
 
 
-def _count_outside_chars(page, boxes) -> int:
+def _note_mixed_page(stats: dict, has_table: bool, para_chars: int) -> None:
+    """表与正文同页且正文不短 → 记一笔"这页是混排"（内容现在都会导出，只作提示）。"""
+    if has_table and para_chars >= MIXED_TEXT_MIN:
+        stats["mixed_pages"] += 1
+
+
+def _text_page_stream(page, page_no: int, stats: dict) -> List[dict]:
     """
-    数一数落在所有表格框之外的字符数 —— 这些就是"不会进 Excel 的正文"。
+    文字版：一页的有序内容流（段落 / 表标题 / 表格），与 Word 路径同一套解析。
 
-    Excel 只装表格，正文、标题、落款一律不导（这是功能定位，不是缺陷）。
-    但用户看结果时只看到一张表，无从知道同一页上还有一段通知正文被丢掉了；
-    甲方拿这份 Excel 去汇总，就可能漏掉关键口径说明。所以这里把量算出来，
-    由提示语明说。算字符而不是词：中文没有空格，pdfplumber 的分词粒度不可靠。
+    表格包成 TableBlock 塞进流里（带页码与页内序号，跨页合并要用），
+    段落与标题原样带上。表外正文多时记 mixed_pages。
     """
-    if not boxes:
-        return 0
-    n = 0
-    for ch in page.chars:
-        cx = (ch["x0"] + ch["x1"]) / 2
-        cy = (ch["top"] + ch["bottom"]) / 2
-        if any(
-            x0 - 2 <= cx <= x1 + 2 and top - 2 <= cy <= bottom + 2
-            for x0, top, x1, bottom in boxes
-        ):
-            continue
-        n += 1
-    return n
-
-
-def _text_page_blocks(page, page_no: int, stats: dict) -> List[TableBlock]:
-    """文字版：与 Word 路径同一套识别 + 修正，只是结果不写 docx。"""
-    tables, _strategy, _fill_rate, _rejected = find_tables_robust(page)
-    blocks: List[TableBlock] = []
+    items = text_page_items(page, stats)
+    out: List[dict] = []
     order = 0
-    for t in tables:
-        try:
-            raw = t.extract()
-        except Exception:
-            continue
-        if not raw:
-            continue
-        result = fix_table(raw)
-        stats["table_titles"] += len(result["titles"])
-        for tbl in result["tables"]:
+    para_chars = 0
+    for it in items:
+        if it["kind"] == "table":
             order += 1
-            blocks.append(
-                TableBlock(
-                    page_start=page_no,
-                    page_end=page_no,
-                    rows=[_norm_row(r) for r in tbl],
-                    source=SOURCE_TEXT,
-                    order_in_page=order,
-                )
+            stats["text_tables"] += 1
+            blk = TableBlock(
+                page_start=page_no,
+                page_end=page_no,
+                rows=[_norm_row(r) for r in it["rows"]],
+                source=SOURCE_TEXT,
+                order_in_page=order,
+                merges=it.get("merges"),
             )
-    if blocks:
-        stats["text_tables"] += len(blocks)
-        # 只在这页确实取到表时才算：整页没表的情况已经由 pages_without_table 报了，
-        # 两边都报会让同一件事说两遍。
-        boxes = [tuple(t.bbox) for t in tables if getattr(t, "bbox", None)]
-        outside = _count_outside_chars(page, boxes)
-        if outside >= DROPPED_TEXT_MIN:
-            stats["mixed_pages"] += 1
-            stats["dropped_chars"] += outside
-    return blocks
+            out.append({"kind": "table", "y": it.get("y", 0), "block": blk})
+        elif it["kind"] == "title":
+            stats["table_titles"] += 1
+            out.append(it)
+        else:
+            para_chars += len(it["para"].get("text", ""))
+            out.append(it)
+    _note_mixed_page(stats, bool(order), para_chars)
+    return out
 
 
-def _scan_page_blocks(pdfium_doc, page_idx: int, page_no: int, stats: dict) -> List[TableBlock]:
-    """扫描件：渲染 -> 转正 -> OCR -> 重建带框表格。失败原因照实记，不硬凑。"""
+def _scan_page_stream(pdfium_doc, page_idx: int, page_no: int, stats: dict) -> List[dict]:
+    """扫描件：一页的有序内容流（渲染 -> 转正 -> OCR -> 表格重建），失败原因照实记。"""
     pil, items, _angle = read_scanned_page(pdfium_doc, page_idx, stats)
     stats["photo_scores"].append(estimate_photo_likelihood(pil))
     for it in items:
+        # 只统计强框：弱框（小字补识别）分低但内容对，算进去会把置信度拉低，
+        # 与「PDF 转 Word」页签的数字对不上（同一份文件两个口径会让人以为哪边坏了）
+        if it.get("weak"):
+            continue
         stats["ocr_scores"].append(float(it.get("score", 1.0)))
-
     if not items:
         return []
 
-    result = rebuild_table(pil, items)
-    if not result.ok:
-        if result.likely:
-            key = result.reason.split("(")[0]
-            stats["scan_table_failed"][key] = stats["scan_table_failed"].get(key, 0) + 1
-        return []
-
-    stats["scan_tables"] += 1
-    # 同上：OCRD 出来的字减去真正落进格子的字，差就是这页表外的正文/标题。
-    # 扫描件这条路没有 bbox 逐字可用，用字符总量相减，够用。
-    table_chars = sum(len(c) for row in result.rows for c in row if c)
-    outside = sum(len(it.get("text", "")) for it in items) - table_chars
-    if outside >= DROPPED_TEXT_MIN:
-        stats["mixed_pages"] += 1
-        stats["dropped_chars"] += outside
-    return [
-        TableBlock(
-            page_start=page_no,
-            page_end=page_no,
-            rows=[_norm_row(r) for r in result.rows],
-            source=SOURCE_SCAN,
-            order_in_page=1,
-        )
-    ]
+    page_items = scan_page_items(pil, items, stats)
+    out: List[dict] = []
+    para_chars = 0
+    has_table = False
+    for it in page_items:
+        if it["kind"] == "table":
+            has_table = True
+            blk = TableBlock(
+                page_start=page_no,
+                page_end=page_no,
+                rows=[_norm_row(r) for r in it["rows"]],
+                source=SOURCE_SCAN,
+                order_in_page=1,
+                merges=it.get("merges"),
+            )
+            out.append({"kind": "table", "y": it.get("y", 0), "block": blk})
+        else:
+            para_chars += len(it["para"].get("text", ""))
+            out.append(it)
+    _note_mixed_page(stats, has_table, para_chars)
+    return out
 
 
 # ---------------------------------------------------------------- 跨页续表合并
@@ -340,20 +334,6 @@ def count_ambiguous_continuations(blocks: List[TableBlock]) -> int:
     return count
 
 
-def _sheet_title(block: TableBlock, used: set) -> str:
-    """工作表名带上页码，方便对照原件。"""
-    if block.page_start == block.page_end:
-        base = f"第{block.page_start:02d}页-表{block.order_in_page}"
-    else:
-        base = f"第{block.page_start:02d}-{block.page_end:02d}页-表{block.order_in_page}"
-    title = base
-    index = 2
-    while title.lower() in used:
-        title = f"{base}-{index}"
-        index += 1
-    return title
-
-
 def convert(
     pdf_path: str,
     out_path: str,
@@ -365,10 +345,12 @@ def convert(
     merge: bool = True,
 ) -> dict:
     """
-    把 PDF 里的表格导出成 xlsx。
+    把 PDF 的**全文内容**导出成 xlsx：红头、标题、正文、落款与所有表格
+    都进同一张工作表，按原文顺序混排（照 WPS 的做法）。
 
-    返回统计 dict（含 hints 与 output）。没取到任何表格时抛 NoTableFoundError ——
-    这是本功能最重要的行为约定：宁可告诉用户"没有表"，也不交空文件。
+    表格带合并单元格（扫描件从线缺失推断）；跨页续表按四条判据合并。
+    返回统计 dict（含 hints 与 output）。整份 PDF 一张表都没有时抛
+    NoTableFoundError —— 没有表就不必转 Excel，正文请用「PDF 转 Word」。
     """
     t0 = time.time()
 
@@ -376,6 +358,7 @@ def convert(
         probe(pdf_path, password=password, max_bytes=MAX_FILE_BYTES, max_pages=MAX_PAGES)
 
     stats = new_stats()
+    stream: List[dict] = []
     blocks: List[TableBlock] = []
 
     pdfium_doc = None
@@ -388,20 +371,24 @@ def convert(
                 if should_cancel and should_cancel():
                     raise CancelledError("转换已取消。")
                 if on_progress:
-                    on_progress(i + 1, limit, "正在提取表格")
+                    on_progress(i + 1, limit, "正在解析内容")
 
                 stats["pages"] += 1
                 page = pdf.pages[i]
                 page_no = i + 1
                 if is_scanned_page(page):
                     stats["scanned_pages"] += 1
-                    got = _scan_page_blocks(pdfium_doc, i, page_no, stats)
+                    got = _scan_page_stream(pdfium_doc, i, page_no, stats)
                 else:
                     stats["text_pages"] += 1
-                    got = _text_page_blocks(page, page_no, stats)
-                if not got:
+                    got = _text_page_stream(page, page_no, stats)
+                if not any(it["kind"] == "table" for it in got):
                     stats["pages_without_table"] += 1
-                blocks.extend(got)
+                stats["paragraphs"] += sum(1 for it in got if it["kind"] in ("para", "title"))
+                for it in got:
+                    if it["kind"] == "table":
+                        blocks.append(it["block"])
+                stream.extend(got)
     except Pdf2WordError:
         raise
     except Exception as exc:
@@ -432,12 +419,13 @@ def convert(
 
     stats["ambiguous_continuations"] = count_ambiguous_continuations(blocks)
 
+    # 跨页合并会吞掉后一张表：从内容流里移除，存活表的 rows 已就地并好
+    alive = {id(b) for b in blocks}
+    stream = [it for it in stream if it.get("block") is None or id(it["block"]) in alive]
+
     workbook = new_workbook()
     used_titles: set = set()
-    for blk in blocks:
-        title = _sheet_title(blk, used_titles)
-        write_sheet(workbook, title, blk.rows, has_header=True, used_titles=used_titles)
-        stats["sheet_titles"].append(workbook.worksheets[-1].title)
+    ws = write_document_sheet(workbook, "全文", stream, used_titles=used_titles)
 
     finalize(workbook)
 
@@ -446,10 +434,11 @@ def convert(
     save(workbook, final_path)
 
     stats["tables"] = len(blocks)
-    stats["sheets"] = len(blocks)
-    stats["rows"] = sum(len(b.rows) for b in blocks)
+    stats["sheets"] = 1
+    stats["sheet_titles"] = [ws.title]
+    stats["rows"] = ws.max_row
     stats["data_rows"] = sum(max(len(b.rows) - 1, 0) for b in blocks)
-    stats["cols"] = max((b.n_cols for b in blocks), default=0)
+    stats["cols"] = ws.max_column
     stats["cells"] = sum(len(b.rows) * b.n_cols for b in blocks)
     # openpyxl 对超过 32767 字符的格子是静默截断，不抛异常；这里数出来，
     # 由提示语明说"超出部分被截断"，否则用户以为导出的是全文。

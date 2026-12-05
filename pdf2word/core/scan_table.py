@@ -55,6 +55,11 @@ SKEW_LIMIT_DEG = 1.5
 # 用一个宽松阈值兜住"极端不均"，避免误伤真实表格里的宽备注列。
 MAX_WIDTH_SPREAD = 2.4
 
+# 合并单元格推断：相邻格之间的分隔线"没画"就是合并（扫描件没有矢量线，只能这么推）。
+# 实测真实公文：合并区覆盖率 0.00、正常分隔线 1.00，阈值 0.5 两侧都离得很远。
+MERGE_COVER = 0.5
+MERGE_SEG_PAD = 4  # 线段两端内缩，避开格角的墨点
+
 # 线检测核长（相对页面尺寸）
 H_KERNEL_DIV = 30
 V_KERNEL_DIV = 30
@@ -102,6 +107,8 @@ class TableResult:
     # 页面**看起来有没有表**。没有的话失败不值得报给用户 ——
     # 否则每一页扫描件都会被报成"疑似表格未能重建"，提示就成了噪音。
     likely: bool = False
+    # 合并单元格矩形 (r1, c1, r2, c2)，由线缺失推断，见 find_merged_rects
+    merges: List[Tuple[int, int, int, int]] = field(default_factory=list)
 
 
 def _to_gray(pil) -> np.ndarray:
@@ -230,11 +237,139 @@ def detect_grid(pil, gray: Optional[np.ndarray] = None):
     return grid, "", line_counts
 
 
+def find_merged_rects(horiz: np.ndarray, vert: np.ndarray, grid: "Grid") -> List[Tuple[int, int, int, int]]:
+    """
+    从横竖线掩膜的"线缺失"推断合并单元格。
+
+    扫描件没有矢量表格线，合并关系只能靠"这格隔壁本来该有的分隔线没画"来推：
+      竖线在某行内缺失 → 该行相邻两列合并（如「关停取缔数」横跨已/未 两列）
+      横线在某列内缺失 → 该列相邻两行合并（如「序号」横跨上下两级表头）
+    只报矩形：并查集算出的连通块必须恰好铺满包围盒，L 形/不规则形不猜（宁可不并）。
+    """
+    rows, cols = grid.rows, grid.cols
+    if rows < 1 or cols < 1:
+        return []
+    parent = {(r, c): (r, c) for r in range(rows) for c in range(cols)}
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for c in range(1, cols):  # 竖线缺失 → 同行左右合并
+        x = grid.xs[c]
+        for r in range(rows):
+            y0, y1 = grid.ys[r] + MERGE_SEG_PAD, grid.ys[r + 1] - MERGE_SEG_PAD
+            if y1 <= y0:
+                continue
+            strip = vert[y0:y1, max(x - 2, 0):x + 3]
+            cov = float((strip > 0).any(axis=1).mean())
+            if cov < MERGE_COVER:
+                union((r, c - 1), (r, c))
+    for r in range(1, rows):  # 横线缺失 → 同列上下合并
+        y = grid.ys[r]
+        for c in range(cols):
+            x0, x1 = grid.xs[c] + MERGE_SEG_PAD, grid.xs[c + 1] - MERGE_SEG_PAD
+            if x1 <= x0:
+                continue
+            strip = horiz[max(y - 2, 0):y + 3, x0:x1]
+            cov = float((strip > 0).any(axis=0).mean())
+            if cov < MERGE_COVER:
+                union((r - 1, c), (r, c))
+
+    groups: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    for r in range(rows):
+        for c in range(cols):
+            groups.setdefault(find((r, c)), []).append((r, c))
+    rects = []
+    for cells in groups.values():
+        if len(cells) == 1:
+            continue
+        rs = [r for r, _ in cells]
+        cs = [c for _, c in cells]
+        r1, r2, c1, c2 = min(rs), max(rs), min(cs), max(cs)
+        if len(cells) == (r2 - r1 + 1) * (c2 - c1 + 1):
+            rects.append((r1, c1, r2, c2))
+    rects.sort()
+    return rects
+
+
+def _absorbed_by_merge(merges, row: int, col_before: int, col_after: int) -> bool:
+    """这一行的 col_before|col_after 分隔线是否被合并区吃掉（吃掉就不该切框）。"""
+    for r1, c1, r2, c2 in merges or ():
+        if r1 <= row <= r2 and c1 <= col_before and col_after <= c2:
+            return True
+    return False
+
+
+def split_items_at_grid(items, grid: "Grid", merges=()):
+    """
+    把跨格的 OCR 框按真实网格线切开，文字按字符位置四舍五入分给各格。
+
+    为什么必须切：一行表头被 OCR 读成一个框（「序县（市、」横跨序号列与县名列），
+    不切就把两个格子的字挤进同一格 —— 这是"合并表头摊错"的直接来源。
+    切分点取 round：实测 frac 1.24→「序」、1.91→「序号」、6.07→「已整合搬迁数」全对；
+    合并区内的线不切（「关停取缔数」横跨两列，本来就是一个格子）。
+    表外的标题/落款不切。
+    """
+    out = []
+    for it in items:
+        cx = (it["x0"] + it["x1"]) / 2
+        cy = (it["top"] + it["bottom"]) / 2
+        if not (grid.ys[0] <= cy <= grid.ys[-1] and grid.xs[0] <= cx <= grid.xs[-1]):
+            out.append(it)
+            continue
+        row = max(i for i, y in enumerate(grid.ys) if y <= cy)
+        row = min(row, grid.rows - 1)
+
+        cuts = []  # (x 坐标, 列边界序号)
+        for c in range(1, grid.cols):
+            x = grid.xs[c]
+            if it["x0"] + 1 < x < it["x1"] - 1 and not _absorbed_by_merge(merges, row, c - 1, c):
+                cuts.append((x, c))
+        if not cuts:
+            out.append(it)
+            continue
+
+        text = it["text"]
+        n = len(text)
+        width = max(it["x1"] - it["x0"], 1e-6)
+        bounds = [it["x0"]] + [x for x, _ in cuts] + [it["x1"]]
+        idxs = [0]
+        for x, _ in cuts:
+            k = int(round((x - it["x0"]) / width * n))
+            k = max(idxs[-1], min(k, n))
+            idxs.append(k)
+        idxs.append(n)
+        for i in range(len(bounds) - 1):
+            piece = text[idxs[i]:idxs[i + 1]]
+            if not piece:
+                continue
+            out.append(
+                {
+                    **it,
+                    "text": piece,
+                    "x0": bounds[i],
+                    "x1": bounds[i + 1],
+                }
+            )
+    return out
+
+
 def fill_cells(grid: Grid, items: Sequence[dict]) -> Tuple[List[List[str]], int]:
     """
     把 OCR 文本块按中心点填进格子。
 
     同一格里多个文本块按 (top, x0) 排序后拼接（中文不加空格）。
+    弱框（weak=True，识别分 0.3~0.5 的小字：序号、单字表头）也要填 ——
+    它们常是格子里的第二行（"”企业总"下面的"数"），只补空格会丢字。
+    正文不收弱框（那是 _write_paragraphs 的事），表格照单全收。
     返回 (二维文本, 落在表内的文本块数)。
     """
     buckets: Dict[Tuple[int, int], List[dict]] = {}
@@ -255,7 +390,49 @@ def fill_cells(grid: Grid, items: Sequence[dict]) -> Tuple[List[List[str]], int]
     return table, inside
 
 
-def rebuild_table(pil, items: Sequence[dict]) -> TableResult:
+def _rescue_empty_cells(pil, grid: "Grid", table, merges, cell_ocr) -> List[List[str]]:
+    """
+    空格子但有墨迹 -> 裁出来补识别（cell_ocr 由调用方提供）。
+
+    为什么需要：整页检测会漏掉窄列里的小字/淡字。实测某明细表的序号「1」
+    只有 43 个墨点，检测器连框都不给、整页识别读不到；裁出来放大 3 倍能读成「1」。
+    只补空格子，不动已有内容；识别不出来就留空，不硬凑。合并区内的空格不补
+    （文字都归在左上格），合并区本身是空的才补整块。
+    """
+    gray = _to_gray(pil)
+    bw = _binarize(gray)
+    covered = set()
+    anchors = {}
+    for r1, c1, r2, c2 in merges or ():
+        anchors[(r1, c1)] = (r1, c1, r2, c2)
+        for r in range(r1, r2 + 1):
+            for c in range(c1, c2 + 1):
+                if (r, c) != (r1, c1):
+                    covered.add((r, c))
+
+    w, h = pil.size
+    for r in range(grid.rows):
+        for c in range(grid.cols):
+            if table[r][c] or (r, c) in covered:
+                continue
+            if (r, c) in anchors:
+                r1, c1, r2, c2 = anchors[(r, c)]
+                x0, x1 = int(grid.xs[c1]), int(grid.xs[c2 + 1])
+                y0, y1 = int(grid.ys[r1]), int(grid.ys[r2 + 1])
+            else:
+                x0, x1 = int(grid.xs[c]), int(grid.xs[c + 1])
+                y0, y1 = int(grid.ys[r]), int(grid.ys[r + 1])
+            ink = bw[y0 + 3:y1 - 3, x0 + 3:x1 - 3]
+            if ink.size == 0 or int((ink > 0).sum()) < 12:
+                continue
+            crop = pil.crop((max(x0 - 2, 0), max(y0 - 2, 0), min(x1 + 2, w), min(y1 + 2, h)))
+            text = (cell_ocr(crop) or "").strip()
+            if text:
+                table[r][c] = text
+    return table
+
+
+def rebuild_table(pil, items: Sequence[dict], cell_ocr=None) -> TableResult:
     """
     扫描页表格重建入口。
 
@@ -291,7 +468,17 @@ def rebuild_table(pil, items: Sequence[dict]) -> TableResult:
                 likely=False,  # 结构本身已不可信，报出去只会让用户困惑
             )
 
+        # 合并单元格：先从线缺失推断，再按"真实存在的线"切跨格框，最后填格。
+        # 顺序不能反 —— 切框要先知道哪些线是合并区内部的假线。
+        bw = _binarize(gray)
+        horiz, vert = _line_masks(bw)
+        merges = find_merged_rects(horiz, vert, grid)
+        items = split_items_at_grid(items, grid, merges)
         table, inside = fill_cells(grid, items)
+        table = _apply_merges(table, merges)
+        if cell_ocr is not None:
+            table = _rescue_empty_cells(pil, grid, table, merges, cell_ocr)
+
         cells = grid.rows * grid.cols
         filled = sum(1 for row in table for c in row if c)
         fill_ratio = filled / max(cells, 1)
@@ -333,6 +520,20 @@ def rebuild_table(pil, items: Sequence[dict]) -> TableResult:
             grid=grid,
             consumed=inside,
             skew_deg=skew,
+            merges=merges,
         )
     except Exception as exc:  # 任何意外都不许打断整页
         return TableResult(ok=False, reason=f"error:{type(exc).__name__}")
+
+
+def _apply_merges(table: List[List[str]], merges) -> List[List[str]]:
+    """合并区的文字归到左上格，其余格留空（写出时再真正合并单元格）。"""
+    for r1, c1, r2, c2 in merges or ():
+        parts = []
+        for r in range(r1, r2 + 1):
+            for c in range(c1, c2 + 1):
+                if table[r][c]:
+                    parts.append(table[r][c])
+                table[r][c] = ""
+        table[r1][c1] = "".join(parts)
+    return table

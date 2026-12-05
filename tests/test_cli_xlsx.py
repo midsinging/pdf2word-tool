@@ -122,14 +122,21 @@ class XlsxCliTest(unittest.TestCase):
             [n for n in os.listdir(self.out) if n.endswith(".xlsx")], []
         )
 
-    def test_no_merge_keeps_two_sheets(self):
+    def test_no_merge_keeps_two_tables(self):
+        """--no-merge 不并续表：两张表在工作表里各占一段（全文一张 Sheet）。"""
         pdf = self._pdf(
             "cross.pdf", [[[HEADER] + _rows(1, 3)], [[HEADER] + _rows(4, 2)]]
         )
         code, _ = self._run([pdf, "-o", self.out, "--no-merge"])
         self.assertEqual(code, 0)
         path = os.path.join(self.out, os.path.splitext(os.path.basename(pdf))[0] + ".xlsx")
-        self.assertEqual(len(openpyxl.load_workbook(path).sheetnames), 2)
+        wb = openpyxl.load_workbook(path)
+        self.assertEqual(len(wb.sheetnames), 1)
+        ws = wb.worksheets[0]
+        headers = sum(
+            1 for r in range(1, ws.max_row + 1) if ws.cell(row=r, column=1).value == "序号"
+        )
+        self.assertEqual(headers, 2, "两张表的表头都该在（未合并）")
 
     def test_merge_is_default(self):
         pdf = self._pdf(

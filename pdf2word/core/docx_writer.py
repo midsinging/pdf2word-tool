@@ -54,8 +54,8 @@ def write_paragraph(doc, para: dict, stats: dict, page_width: float) -> None:
     stats["merged_lines"] += para.get("line_count", 1)
 
 
-def write_table(doc, data, stats: dict) -> None:
-    """把二维数据写成 docx 表格，首行加粗。"""
+def write_table(doc, data, stats: dict, merges=None) -> None:
+    """把二维数据写成 docx 表格，首行加粗。merges 是 (r1,c1,r2,c2) 合并矩形。"""
     if not data:
         return
     n_rows = len(data)
@@ -78,6 +78,12 @@ def write_table(doc, data, stats: dict) -> None:
                 run.font.size = Pt(TABLE_FONT_SIZE)
                 if i == 0:
                     run.font.bold = True
+
+    # 合并单元格：文字已经归到左上格，这里把区域真正并起来。
+    # 必须放在填字之后 —— python-docx 的 merge 会把被并格的文字拼进主格。
+    for r1, c1, r2, c2 in merges or ():
+        if (r1, c1) != (r2, c2):
+            wt.cell(r1, c1).merge(wt.cell(r2, c2))
 
     stats["tables"] += 1
     stats["table_cells"] += n_rows * n_cols

@@ -124,7 +124,7 @@ class XlsxHintsTest(unittest.TestCase):
     def test_clean_export_has_only_headline(self):
         h = build_xlsx_hints(self._stats())
         self.assertEqual(len(h.messages), 1)
-        self.assertIn("已导出 1 张表", h.messages[0])
+        self.assertIn("已把正文与 1 张表按原文顺序导出", h.messages[0])
 
     def test_scan_table_failure_not_reported_twice(self):
         """
@@ -164,7 +164,7 @@ class XlsxHintsTest(unittest.TestCase):
 
     def test_mixed_page_message(self):
         h = build_xlsx_hints(self._stats(mixed_pages=1))
-        self.assertTrue(any("1 页除表格外还有正文" in m for m in h.messages))
+        self.assertTrue(any("1 页是正文与表格混排" in m for m in h.messages))
 
     def test_merged_message(self):
         h = build_xlsx_hints(self._stats(merged_tables=2))
