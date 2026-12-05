@@ -27,10 +27,20 @@ OCR_LINE_TOL = 14
 # OCR 结果统一字号，避免行高抖动触发 size_changed 误判
 OCR_FONT_SIZE = 10.5
 
-# 旋转页判定：竖线明显多于横线，说明表格是横排放进竖版扫描页的
+# 旋转页判定一（粗筛）：竖线明显多于横线，说明表格是横排放进竖版扫描页的
 # （实测一份旋转扫描的公文第 5 页：12 横 / 24 竖；正常页是 2 横 / 0 竖）
 ROTATE_MIN_LINES = 6
 ROTATE_DOMINANCE = 1.5
+
+# 旋转页判定二（主判据）：文本块的宽高比中位数。
+# 横排的一行字远宽于高 —— 实测普通文字页 13~26、密集表格页 2.3~2.7；
+# 被竖着扫进来时一行字变成一根竖条，整页只剩 0.05~0.47。
+# 这条是为"列多行少的横排表格"补的：它转 90° 后竖线并不占绝对多数
+# （实测某份明细表 21 横 / 9 竖），靠行数判据会漏（2026-12-05 实测漏掉第 6 页）。
+SIDEWAYS_AR = 1.2       # 低于它才怀疑"躺倒"
+UPRIGHT_AR = 2.0        # 转正后必须达到这个宽高比，才算转正成功
+SIDEWAYS_MIN_BLOCKS = 4  # 块太少时宽高比没有统计意义，退回行数判据
+FLIP_RATIO_LIMIT = 0.5   # 行方向分类器判为 180° 的比例超过它，说明整页是倒的
 
 _ocr = None
 # RapidOCR 单例在多线程下并发调用缺乏官方线程安全保证，
@@ -190,6 +200,10 @@ def _probe_angle(pil) -> int:
     为什么不直接整页试两次：整页 OCR 一次 2 秒，两次就翻倍；
     而且转反时检测模型会把躺倒的字切成大量碎框，又慢又费内存。
     裁剪只要 0.1~0.8 秒，足够分辨方向。
+
+    注：RapidOCR 带行方向分类器，会把每行 180° 的翻转纠回来，所以 ±90 两个方向
+    "读出的字数"往往几乎相等（实测 186 vs 184）。**它分不出正倒**，只能作为
+    分类器不可用时的退路；正常路径见 _flip_ratio()。
     """
     best = (0, -90)
     for angle in (-90, 90):
@@ -208,23 +222,135 @@ def _probe_angle(pil) -> int:
     return best[1]
 
 
+def _median_aspect(items) -> float:
+    """
+    文本块"宽 / 高"的中位数。
+
+    横排文本 >> 1，躺倒后 << 1，是最直接的"字往哪边排"的量度。
+    单字块（一个汉字近乎正方形）也能用：整页取中位数，不会被个别块带偏。
+    """
+    vals = []
+    for it in items:
+        w = it["x1"] - it["x0"]
+        h = it["bottom"] - it["top"]
+        if h > 0 and w > 0:
+            vals.append(w / h)
+    if not vals:
+        return 0.0
+    return float(np.median(vals))
+
+
+def _flip_ratio(pil, items, limit: int = 20):
+    """
+    用 OCR 自带的文本行方向分类器，估计"这一帧里有多少行是倒着的"。
+
+    分类器只认 0° / 180°，但足够区分 ±90：转对方向时整页是正的（比例≈0），
+    转反方向时整页倒过来（比例≈1）。实测某份公文第 5 页：-90 为 0.00、+90 为 0.95；
+    第 6 页：-90 为 0.00、+90 为 1.00。
+
+    取不到结果（分类器不可用 / 没有可用裁剪）返回 None，由调用方退回旧逻辑。
+    """
+    try:
+        ocr = get_ocr()
+        arr = np.array(pil)
+        crops = []
+        for it in sorted(items, key=lambda d: -len(d["text"]))[:limit]:
+            if len(it["text"]) < 2:
+                continue
+            x0 = max(int(it["x0"]) - 2, 0)
+            x1 = int(it["x1"]) + 2
+            y0 = max(int(it["top"]) - 2, 0)
+            y1 = int(it["bottom"]) + 2
+            crop = arr[y0:y1, x0:x1]
+            if crop.size and crop.shape[0] >= 8:
+                crops.append(crop[:, :, ::-1])
+        if not crops:
+            return None
+        with _ocr_lock:  # 分类器与识别器共用一个 onnx 会话，串行化
+            _, cls_res, _ = ocr.text_cls(crops)
+        labels = [str(r[0]) for r in cls_res]
+        if not labels:
+            return None
+        return sum(1 for lb in labels if "180" in lb) / len(labels)
+    except Exception:
+        return None
+
+
+def _rotate_items_180(size, items):
+    """
+    把文本块坐标整体转 180°。
+
+    分类器已经把每行倒着的文字纠回正序再识别，所以文字不用动，只翻坐标
+    —— 换来的好处是不必再跑一遍整页 OCR。
+    """
+    w, h = size
+    out = []
+    for it in items:
+        out.append(
+            {
+                **it,
+                "x0": w - it["x1"],
+                "x1": w - it["x0"],
+                "top": h - it["bottom"],
+                "bottom": h - it["top"],
+            }
+        )
+    return out
+
+
+def _looks_sideways_by_lines(pil) -> bool:
+    """旧判据：竖线明显多于横线。作为宽高比判据的兜底（块太少时用）。"""
+    h_lines, v_lines = count_lines(pil)
+    return v_lines >= ROTATE_MIN_LINES and v_lines > ROTATE_DOMINANCE * max(h_lines, 1)
+
+
 def _orient(pil):
     """
     页面若是横排内容被竖着扫进来的，就转正再识别。
 
-    判断依据：竖线明显多于横线（表格的行线转 90° 后变成竖线）。
+    两步判据，任一命中就当"疑似躺倒"，但转完必须真的更像横排才采用：
+      1. 文本块宽高比中位数 < SIDEWAYS_AR —— 主判据，列多行少的表格靠它才认得出；
+      2. 竖线明显多于横线 —— 兜底，块太少、宽高比没有统计意义时用。
+
+    方向用 OCR 行方向分类器定（转反会让表格整页倒置、行序列序全反）。
     返回 (图像, 文本块, 旋转角度)。
     """
-    h_lines, v_lines = count_lines(pil)
-    if not (v_lines >= ROTATE_MIN_LINES and v_lines > ROTATE_DOMINANCE * max(h_lines, 1)):
-        return pil, _ocr_items(pil), 0
+    items = _ocr_items(pil)
 
-    angle = _probe_angle(pil)
-    rotated = pil.rotate(angle, expand=True)
-    items = _ocr_items(rotated)
-    if not items:  # 转正后一个块都没读到，宁可回原图，也不能交白卷
-        return pil, _ocr_items(pil), 0
-    return rotated, items, angle
+    aspect = _median_aspect(items) if len(items) >= SIDEWAYS_MIN_BLOCKS else None
+    suspect = aspect is not None and aspect < SIDEWAYS_AR
+    if not suspect:
+        # 宽高比不像躺倒，再用行数兜一层；这层要算形态学，别白跑
+        suspect = _looks_sideways_by_lines(pil)
+    if not suspect:
+        return pil, items, 0
+
+    # 先按 -90 转一次。转完宽高比必须明显变大，否则说明本来就该竖着 ——
+    # 宁可少转（原样交给 OCR，最差是读得难看），也不能把正常页转倒。
+    rotated = pil.rotate(-90, expand=True)
+    items_r = _ocr_items(rotated)
+    if not items_r:
+        return pil, items, 0
+    aspect_r = _median_aspect(items_r)
+    if aspect_r < UPRIGHT_AR or (aspect is not None and aspect_r < aspect * 2):
+        return pil, items, 0
+
+    # 方向：分类器说整页倒着，就再翻 180°（净旋转 +90）
+    flip = _flip_ratio(rotated, items_r)
+    if flip is None:
+        angle = _probe_angle(pil)  # 分类器不可用时的退路
+        if angle == -90:
+            return rotated, items_r, -90
+        rotated = pil.rotate(angle, expand=True)
+        items_r = _ocr_items(rotated)
+        if not items_r:
+            return pil, items, 0
+        return rotated, items_r, angle
+
+    if flip > FLIP_RATIO_LIMIT:
+        upright = rotated.rotate(180, expand=True)
+        return upright, _rotate_items_180(upright.size, items_r), 90
+    return rotated, items_r, -90
 
 
 def read_scanned_page(pdf_doc, page_idx: int, stats: Optional[dict] = None):

@@ -40,6 +40,14 @@ MIN_FILL_RATIO = 0.25      # 非空格子占比下限（正常有数据的表）
 # 而"密集文字被当成线"的假网格列覆盖只有 0.12。
 MIN_ROW_COVERAGE = 0.60
 MIN_COL_COVERAGE = 0.50
+# 空白表单（待填的明细表）：整页只有表头有字，数据行一行都没填 ——
+# 行覆盖率必然很低（实测 8 行 × 20 列、只有第 1 行有字，行覆盖 0.12 / 格填充 0.10），
+# 会被上面的覆盖率判据误杀。区分"真空白表单"与"页面装饰框"看三点：
+# 有字的行不超过前 2 行、列数 ≥4、表头那一行一半以上格子有字。
+BLANK_FORM_HEADER_ROWS = 2
+BLANK_FORM_MIN_COLS = 4
+BLANK_FORM_MIN_ROWS = 3
+MIN_HEADER_FILL = 0.50
 # 倾角上限：实测 1.0° 仍能正确认出 8 列，2.0° 会把两列并成一列（7 列）、3.0° 彻底错乱。
 # 所以 1.5° 以上一律拒绝 —— 宁可退回文字，也不给用户一张错表。
 SKEW_LIMIT_DEG = 1.5
@@ -293,12 +301,23 @@ def rebuild_table(pil, items: Sequence[dict]) -> TableResult:
         ) / max(grid.cols, 1)
         structural = row_cov >= MIN_ROW_COVERAGE and col_cov >= MIN_COL_COVERAGE
 
+        # 空白表单：只有表头有字，其余行全空。这类表（待填的明细表、报表模板）
+        # 结构是可信的，只是没人填过，不该判成"不是表格"。
+        filled_rows = [i for i, row in enumerate(table) if any(c for c in row)]
+        header_fill = sum(1 for c in table[0] if c) / max(grid.cols, 1)
+        blank_form = (
+            grid.cols >= BLANK_FORM_MIN_COLS
+            and grid.rows >= BLANK_FORM_MIN_ROWS
+            and all(i < BLANK_FORM_HEADER_ROWS for i in filled_rows)
+            and header_fill >= MIN_HEADER_FILL
+        )
+
         if inside < MIN_TEXT_ITEMS:
             # 格子里几乎没字：多半是页边装饰框（红头文件的边框就是这样），不报给用户
             return TableResult(
                 ok=False, reason="few_text_in_grid", grid=grid, likely=False, consumed=inside
             )
-        if fill_ratio < MIN_FILL_RATIO and not (structural and inside >= 8):
+        if fill_ratio < MIN_FILL_RATIO and not (structural and inside >= 8) and not blank_form:
             return TableResult(
                 ok=False, reason=f"low_fill({fill_ratio:.2f})", grid=grid,
                 likely=inside >= MIN_TEXT_ITEMS * 2, consumed=inside,

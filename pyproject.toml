@@ -4,26 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf2word"
-version = "0.3.2"
+version = "0.3.3"
 description = "PDF 转 Word / PDF 拆分 / PDF 表格转 Excel 桌面工具（本地离线、OCR 内置、完全免费）"
-readme = "README.md"
-license = { text = "MIT" }
-authors = [{ name = "midsinging" }]
 requires-python = ">=3.10"
-keywords = ["pdf", "docx", "xlsx", "ocr", "offline", "pyside6"]
-classifiers = [
-    "Development Status :: 4 - Beta",
-    "Environment :: Win32 (MS Windows)",
-    "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: Microsoft :: Windows",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Topic :: Office/Business :: Office Suites",
-    "Topic :: Text Processing :: Markup",
-]
 dependencies = [
     "pdfplumber==0.11.11",
     "pypdfium2==5.15.2",

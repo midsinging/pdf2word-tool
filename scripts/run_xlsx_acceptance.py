@@ -139,8 +139,10 @@ CASES = [
         "id": "xlsx_real_rotated_scan",
         "sample": "real_rotated_scan_table",
         "category": "真实排版",
-        "check": "转正后重建空白汇总表（23 行 × 11 列）并导出",
-        "expect": {"ok": True, "min_sheets": 1, "min_cols": 8, "scan_tables": 1},
+        # 2026-12-05 改：这份公文有两张横排附件表（汇总表 + 明细表），都在第 5、6 页。
+        # 旧版本只转正第 5 页、只认出 1 张表 —— 判据当时按 1 张写，等于把 bug 当成了预期。
+        "check": "两页都转正、两张表都重建（汇总表 23×11 / 明细表 8×20）并各占一个工作表",
+        "expect": {"ok": True, "min_sheets": 2, "min_cols": 8, "scan_tables": 2},
     },
 ]
 

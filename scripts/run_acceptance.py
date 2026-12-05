@@ -222,19 +222,39 @@ def check_scan_table(docx_path: str, stats: dict, info: dict) -> dict:
 
     if sid.endswith("rotated_scan_table"):
         gt = info.get("ground_truth", {})
+        # 这份公文第 5、6 页各有一张横排附件表（汇总表 / 明细表）。
+        # 只要有一页没转正，第二张表就整页读成竖排乱码 —— 所以既要验转正页数，
+        # 也要验"两张表都在"，只验首表会把旧 bug 当成合格。
+        tables = doc.tables
+        second = None
+        for t in tables[1:]:
+            rows = [[c.text.strip() for c in r.cells] for r in t.rows]
+            if rows:
+                second = {"rows": len(rows), "cols": len(rows[0])}
+                break
         ok = (
-            (stats.get("rotated_pages") or 0) >= gt.get("rotated_pages", 1)
-            and rebuilt >= 1
+            (stats.get("rotated_pages") or 0) >= gt.get("rotated_pages", 2)
+            and rebuilt >= gt.get("tables", 2)
+            and len(tables) >= gt.get("tables", 2)
             and first is not None
             and first["cols"] >= 8
             and first["rows"] >= 20
+            and second is not None
+            and second["cols"] >= 8
+            and second["rows"] >= 3
         )
         return {
-            "check": "自动转正 + 重建空白汇总表",
+            "check": "两页横排表都转正 + 两张表都重建（汇总表 / 明细表）",
             "rotated_pages": stats.get("rotated_pages"),
             "rebuilt": rebuilt,
+            "tables_in_docx": len(tables),
             "first_table": first,
-            "value": f"转正 {stats.get('rotated_pages')} 页；重建 {rebuilt} 张；首表 {first['rows'] if first else 0}行×{first['cols'] if first else 0}列",
+            "second_table": second,
+            "value": (
+                f"转正 {stats.get('rotated_pages')} 页；重建 {rebuilt} 张；docx 里 {len(tables)} 张表；"
+                f"首表 {first['rows'] if first else 0}行×{first['cols'] if first else 0}列；"
+                f"次表 {second['rows'] if second else 0}行×{second['cols'] if second else 0}列"
+            ),
             "passed": ok,
         }
 
