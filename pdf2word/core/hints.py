@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+"""
+转换后的分档提示语。
+
+需求要求按文档类型分档告知用户识别结果的可信程度：
+  文字版                -> 不提示
+  打印体扫描件           -> 提示"建议抽查"
+  拍照/翻拍件            -> 提示"需人工校对"
+  含手写或严重模糊        -> 提示"无法可靠识别"
+
+分档依据两个实测指标：
+  1. OCR 平均置信度
+  2. 页面"翻拍特征"得分（光照不均匀度 + 纸面占比，见 scanpage.estimate_photo_likelihood）
+
+阈值来自 2026-12-04 五份真实样本的实测值：
+  F 红头公文（打印体扫描）  置信度 0.79   翻拍特征 0.02
+  D 影像说明（扫描）        置信度 0.82   翻拍特征 0.72
+  C 用地申请表（拍照+手写）  置信度 0.71   翻拍特征 0.37
+
+两点必须说清楚的局限：
+  - 翻拍特征是经验指标，会把"页面里有大幅暗色图片"误判成翻拍件。
+    所以提示语只说"可能"，并且宁可多提醒，不漏提醒。
+  - 手写内容无法被可靠检测。只能对疑似翻拍件主动提醒"手写部分无法识别"，
+    不能保证发现所有手写。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import List
+
+# 打印体扫描件：置信度达到这个水平且无翻拍特征 -> 建议抽查即可
+OCR_PRINT_OK = 0.75
+# 低于这个水平 -> 整体不可靠
+OCR_ACCEPTABLE = 0.70
+# 翻拍特征得分达到这个水平 -> 按拍照件处理
+PHOTO_LIKELY = 0.30
+
+LEVEL_NONE = "none"  # 纯文字版，无需提示
+LEVEL_OK = "ok"  # 打印体扫描件，建议抽查
+LEVEL_CHECK = "check"  # 疑似拍照/翻拍件，需人工校对
+LEVEL_UNRELIABLE = "unreliable"  # 置信度偏低，无法可靠识别
+
+LEVEL_LABELS = {
+    LEVEL_NONE: "文字版",
+    LEVEL_OK: "打印体扫描件",
+    LEVEL_CHECK: "疑似拍照/翻拍件",
+    LEVEL_UNRELIABLE: "识别不可靠",
+}
+
+
+@dataclass
+class Hints:
+    """一个文件的提示结论。"""
+
+    level: str = LEVEL_NONE
+    messages: List[str] = field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        return LEVEL_LABELS.get(self.level, self.level)
+
+    @property
+    def needs_attention(self) -> bool:
+        return self.level in (LEVEL_CHECK, LEVEL_UNRELIABLE)
+
+    def as_dict(self) -> dict:
+        return {"level": self.level, "label": self.label, "messages": list(self.messages)}
+
+
+# 扫描件表格重建失败原因 -> 给用户看的话
+_SCAN_FAIL_LABELS = {
+    "skewed": "页面倾斜",
+    "no_grid": "未检出表格线",
+    "too_few_text": "文字块太少",
+    "few_text_in_grid": "表内文字太少",
+    "low_fill": "格子内容过少",
+    "grid_too_small": "网格太小",
+    "grid_too_dense": "网格过密",
+    "table_too_narrow": "表格过窄",
+    "table_too_short": "表格过矮",
+    "image_too_small": "图像分辨率不足",
+    "error": "处理出错",
+}
+
+
+def _scan_table_messages(stats: dict) -> List[str]:
+    """
+    扫描件表格的提示语。
+
+    能重建就报数，不能重建就报"几页、为什么" —— 绝不允许沉默。
+    扫描件表格是需求 3.3 的一期边界，用户必须知道自己拿到了什么。
+    """
+    rebuilt = stats.get("scan_tables", 0) or 0
+    failed = stats.get("scan_table_failed") or {}
+    cells = stats.get("scan_table_cells", 0) or 0
+    messages: List[str] = []
+
+    rotated = stats.get("rotated_pages", 0) or 0
+    if rotated:
+        messages.append(
+            f"有 {rotated} 页扫描件是横排内容被竖着扫进来的，已自动转正后识别，请核对表格方向与栏位。"
+        )
+
+    if rebuilt:
+        messages.append(
+            f"已把 {rebuilt} 张扫描件表格重建为 Word 表格（共 {cells} 个格子）；"
+            "合并单元格不会还原，跨行内容请核对。"
+        )
+    if failed:
+        total = sum(failed.values())
+        detail = "、".join(
+            f"{_SCAN_FAIL_LABELS.get(k, k)} {v} 页"
+            for k, v in sorted(failed.items(), key=lambda kv: -kv[1])
+        )
+        messages.append(
+            f"另有 {total} 页疑似表格未能重建（{detail}），这些页的表格内容以文字形式呈现，需要手工重排。"
+        )
+    if not rebuilt and not failed:
+        messages.append("扫描件中的表格不会重建为 Word 表格，会以文字形式呈现，需要手工重排。")
+    return messages
+
+
+def _level_of(stats: dict) -> str:
+    """按 OCR 置信度与翻拍特征定档。两处（Word / Excel）共用同一套阈值。"""
+    scanned = stats.get("scanned_pages", 0) or 0
+    if scanned <= 0:
+        return LEVEL_NONE
+
+    ocr_avg = stats.get("ocr_avg")
+    photo = stats.get("photo_avg")
+    is_photo = photo is not None and photo >= PHOTO_LIKELY
+
+    if ocr_avg is None or ocr_avg < OCR_ACCEPTABLE:
+        return LEVEL_UNRELIABLE
+    if is_photo or ocr_avg < OCR_PRINT_OK:
+        return LEVEL_CHECK
+    return LEVEL_OK
+
+
+def build_hints(stats: dict) -> Hints:
+    """根据转换统计生成分档提示。"""
+    scanned = stats.get("scanned_pages", 0) or 0
+    if scanned <= 0:
+        return Hints(level=LEVEL_NONE, messages=[])
+
+    ocr_avg = stats.get("ocr_avg")
+    photo = stats.get("photo_avg")
+    low_lines = stats.get("ocr_low_lines", 0) or 0
+
+    is_photo = photo is not None and photo >= PHOTO_LIKELY
+    level = _level_of(stats)
+
+    messages: List[str] = []
+
+    if level == LEVEL_OK:
+        messages.append(
+            f"含 {scanned} 页扫描件，识别置信度 {ocr_avg:.2f}，"
+            "未发现翻拍特征，文字基本可信，建议抽看一遍。"
+        )
+    elif level == LEVEL_CHECK:
+        if is_photo:
+            messages.append(
+                f"含 {scanned} 页扫描件，识别置信度 {ocr_avg:.2f}，"
+                f"页面特征得分 {photo:.2f} 提示可能是拍照或翻拍件（也可能是页内有大幅图片），"
+                "结果需要人工校对，重点核对数字、金额、专有名词与断句。"
+            )
+            messages.append("拍照件常含手写内容，手写部分无法可靠识别，请对照原件补录。")
+        else:
+            messages.append(
+                f"含 {scanned} 页扫描件，识别置信度 {ocr_avg:.2f}，"
+                "结果需要人工校对，重点核对数字、金额、专有名词与断句。"
+            )
+    else:
+        avg_txt = f"{ocr_avg:.2f}" if ocr_avg is not None else "未知"
+        messages.append(
+            f"含 {scanned} 页扫描件，识别置信度 {avg_txt} 偏低，"
+            "可能含手写或模糊内容，这部分无法可靠识别，请对照原件核对。"
+        )
+
+    if low_lines > 0:
+        messages.append(
+            f"有 {low_lines} 处内容识别置信度低于 50%，疑似手写或污损，无法可靠识别。"
+        )
+
+    # 表格：一期能重建"带框扫描表格"，失败时必须明说，不能让用户以为表已经好了
+    messages.extend(_scan_table_messages(stats))
+
+    return Hints(level=level, messages=messages)
+
+
+def build_xlsx_hints(stats: dict) -> Hints:
+    """
+    「PDF 转 Excel」的提示语。
+
+    与 Word 路径共用分档阈值，但话要说得更具体：Excel 的结果是要拿去算的，
+    所以扫描件必须点名"核对数字与编码"，合并过续表要说清并了几处，
+    没识别到表的页也要报数 —— 用户看到的是"少了几行"，而不是"少了几页表"。
+    """
+    tables = stats.get("tables", 0) or 0
+    sheets = stats.get("sheets", 0) or 0
+    merged = stats.get("merged_tables", 0) or 0
+    scanned = stats.get("scanned_pages", 0) or 0
+    no_table_pages = stats.get("pages_without_table", 0) or 0
+    scan_tables = stats.get("scan_tables", 0) or 0
+    rows = stats.get("data_rows", 0) or 0
+    ocr_avg = stats.get("ocr_avg")
+    failed = stats.get("scan_table_failed") or {}
+    failed_total = sum(failed.values())
+
+    level = _level_of(stats)
+    messages: List[str] = []
+
+    if sheets:
+        head = f"已导出 {tables} 张表、{rows} 行数据到 {sheets} 个工作表"
+        if merged:
+            head += f"，其中 {merged} 处跨页续表已合并（重复表头已去掉）"
+        messages.append(head + "。工作表按页码命名，可对照原件。")
+
+    ambiguous = stats.get("ambiguous_continuations", 0) or 0
+    if ambiguous:
+        messages.append(
+            f"另有 {ambiguous} 处相邻两页的表格列数相同、但下一页没有重印表头，"
+            "已保持为两个工作表（不猜）。如果其实是同一张表，把第二张的内容粘到第一张下面即可。"
+        )
+
+    if scanned:
+        if level == LEVEL_OK:
+            messages.append(
+                f"含 {scanned} 页扫描件，识别置信度 {ocr_avg:.2f}，"
+                "文字基本可信，建议打开抽看一遍再拿去算。"
+            )
+        elif level == LEVEL_CHECK:
+            messages.append(
+                f"含 {scanned} 页扫描件，识别置信度 {ocr_avg:.2f}，"
+                "结果需要人工校对，重点核对数字、金额、编码与专有名词 —— 这些字段错了会直接影响汇总。"
+            )
+        else:
+            avg_txt = f"{ocr_avg:.2f}" if ocr_avg is not None else "未知"
+            messages.append(
+                f"含 {scanned} 页扫描件，识别置信度 {avg_txt} 偏低，"
+                "可能含手写或模糊内容，表格数字无法保证准确，请对照原件核对。"
+            )
+        if scan_tables:
+            messages.append(
+                f"其中 {scan_tables} 张表是从扫描件图像里重建的，合并单元格不会还原，"
+                "跨行跨列的内容会落在单格里。"
+            )
+        if failed:
+            detail = "、".join(
+                f"{_SCAN_FAIL_LABELS.get(k, k)} {v} 页"
+                for k, v in sorted(failed.items(), key=lambda kv: -kv[1])
+            )
+            messages.append(
+                f"另有 {failed_total} 页疑似表格未能重建（{detail}），这些页的内容没有导出到 Excel。"
+            )
+
+    # Excel 只装表格。页内还有正文时，用户看到的结果里没有任何痕迹能让他知道
+    # "同一页上那段通知正文没进来" —— 必须明说，否则甲方拿这份表去汇总，
+    # 容易漏掉口径说明（"以上数据不含某某项"这类话通常就在表格上下）。
+    mixed = stats.get("mixed_pages", 0) or 0
+    if mixed and tables:
+        messages.append(
+            f"其中 {mixed} 页除表格外还有正文或标题，这些文字没有导出到 Excel"
+            "（本功能只导表格）。需要全文请用「PDF 转 Word」。"
+        )
+
+    # 扫描件"疑似有表但没重建出来"的页，上面已经单独解释过一次。
+    # pages_without_table 把这类页也算进去了，这里减掉，否则同一页被两条
+    # 提示各报一次，用户会以为有问题的页数凭空多一倍。
+    bare_pages = max(no_table_pages - failed_total, 0)
+    if bare_pages and tables:
+        messages.append(
+            f"另有 {bare_pages} 页没有识别到表格，这些页的内容没有导出到 Excel；"
+            "需要这些页的正文请用「PDF 转 Word」。"
+        )
+
+    long_cells = stats.get("long_cells", 0) or 0
+    if long_cells:
+        messages.append(
+            f"有 {long_cells} 个单元格超过 Excel 的 32767 字符上限，超出部分会被截断，"
+            "完整内容请回原件查看。"
+        )
+    return Hints(level=level, messages=messages)

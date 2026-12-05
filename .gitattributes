@@ -1,0 +1,21 @@
+# 二进制文件一律不做行尾转换、不做文本 diff。
+# 背景：core.autocrlf=true（本机默认），若 git 把某个 PDF 误判成文本，
+# 检出时会被改写行尾 —— 样本和交付物当场损坏，而且不一定立刻发现。
+*.pdf   binary
+*.docx  binary
+*.xlsx  binary
+*.xlsm  binary
+*.zip   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.bmp   binary
+*.bundle binary
+*.exe   binary
+*.dll   binary
+*.pyd   binary
+
+# 源码保持 LF 存储
+*.py    text eol=lf
+*.spec  text eol=lf
+*.toml  text eol=lf

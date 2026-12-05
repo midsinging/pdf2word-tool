@@ -1,0 +1,515 @@
+# -*- coding: utf-8 -*-
+"""
+PDF 转 Excel 主流程测试：真造 PDF、真抽表、真写 xlsx。
+
+覆盖三件必须成立的事：
+  1. 跨页续表能合并成一张（否则 Excel 没法筛选求和）；
+  2. 合并不许乱来 —— 列数不同、表头不同、页不相邻，一律不并；
+  3. 没表的时候必须明确失败，不许交空工作簿。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import unittest
+
+import openpyxl
+
+from pdf2word.core.xlspipeline import (
+    SOURCE_SCAN,
+    SOURCE_TEXT,
+    TableBlock,
+    _mark_page_edges,
+    convert,
+    merge_continuations,
+)
+from pdf2word.infra.errors import CancelledError, NoTableFoundError
+from pdf2word.infra.naming import reset_reservations
+from pdf2word.infra.report import STATUS_SKIPPED, status_for_error
+
+HEADER = ["序号", "单位名称", "负责人", "备注"]
+
+
+def _register_font():
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+    try:
+        pdfmetrics.getFont("STSong-Light")
+    except KeyError:
+        pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+
+
+def _draw_table(c, x, top, data, col_w=110, row_h=26, font="STSong-Light", size=9):
+    """在 canvas 上画一张带框表格。返回表格底边 y。"""
+    rows, cols = len(data), max(len(r) for r in data)
+    width = col_w * cols
+    bottom = top - row_h * rows
+
+    for i in range(rows + 1):
+        y = top - i * row_h
+        c.line(x, y, x + width, y)
+    for j in range(cols + 1):
+        xj = x + j * col_w
+        c.line(xj, top, xj, bottom)
+
+    c.setFont(font, size)
+    for i, row in enumerate(data):
+        for j, val in enumerate(row):
+            if val in (None, ""):
+                continue
+            c.drawString(x + j * col_w + 4, top - (i + 1) * row_h + 7, str(val))
+    return bottom
+
+
+def _make_pdf(path, page_tables, extra_text_pages=0, title="测试表格"):
+    """
+    造一个 PDF。
+
+    page_tables: 每页放几张表 —— [[表1数据, 表2数据], [表1数据], ...]
+    extra_text_pages: 追加几页纯文字（没有表），用来测"无表页"。
+    """
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    _register_font()
+    page_w, page_h = A4
+    c = canvas.Canvas(path, pagesize=A4)
+
+    for tables in page_tables:
+        c.setFont("STSong-Light", 12)
+        c.drawString(40, page_h - 40, title)
+        top = page_h - 70
+        for data in tables:
+            top = _draw_table(c, 45, top, data) - 24
+        c.showPage()
+
+    for _ in range(extra_text_pages):
+        c.setFont("STSong-Light", 10.5)
+        c.drawString(60, page_h - 80, "这一页只有正文，没有表格。")
+        c.drawString(60, page_h - 100, "Excel 导出时这一页的内容不会被带走。")
+        c.showPage()
+
+    c.save()
+    return path
+
+
+def _make_mixed_pdf(path, table_data, prose_lines=None, title="关于做好台账统计工作的通知"):
+    """
+    造一页"标题 + 正文 + 表格 + 正文落款"混排的公文。
+
+    这是 Excel 功能最容易出事的地方：表格上下全是正文，导出的工作簿里
+    必须除了表格内容之外一个字都不多。
+    """
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    _register_font()
+    page_w, page_h = A4
+    c = canvas.Canvas(path, pagesize=A4)
+
+    prose = list(prose_lines or [])
+
+    c.setFont("STSong-Light", 15)
+    c.drawString(55, page_h - 55, title)
+
+    c.setFont("STSong-Light", 10.5)
+    y = page_h - 85
+    for line in prose[:3]:
+        c.drawString(55, y, line)
+        y -= 20
+
+    y -= 12
+    c.setFont("STSong-Light", 10)
+    c.drawString(55, y, "表 1  各单位台账报送情况")
+    y -= 16
+    bottom = _draw_table(c, 55, y, table_data, col_w=105, row_h=26)
+
+    c.setFont("STSong-Light", 10.5)
+    y = bottom - 28
+    for line in prose[3:]:
+        c.drawString(55, y, line)
+        y -= 20
+
+    c.showPage()
+    c.save()
+    return path
+
+
+def _rows(start, count, cols=4):
+    """造一组以序号开头的行。"""
+    out = []
+    for n in range(start, start + count):
+        row = [f"{n:02d}", f"单位{n:02d}", "张三", ""]
+        out.append(row[:cols] + [""] * max(cols - 4, 0))
+    return out
+
+
+def _sheet_names(path):
+    wb = openpyxl.load_workbook(path)
+    return wb.sheetnames
+
+
+class MergeContinuationsTest(unittest.TestCase):
+    """合并判据的纯逻辑测试，不碰 PDF。"""
+
+    @staticmethod
+    def _block(page, rows, start=1):
+        return TableBlock(page_start=page, page_end=page, rows=rows, source=SOURCE_TEXT,
+                          order_in_page=start)
+
+    def test_adjacent_same_header_merges(self):
+        a = self._block(1, [HEADER] + _rows(1, 3))
+        b = self._block(2, [HEADER] + _rows(4, 2))
+        blocks = [a, b]
+        merged = merge_continuations(blocks)
+        self.assertEqual(merged, 1)
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].page_end, 2)
+        self.assertEqual(len(blocks[0].rows), 1 + 5)
+        self.assertEqual(blocks[0].merged_from, 2)
+
+    def test_header_row_dropped_once(self):
+        a = self._block(1, [HEADER, ["01", "甲", "张三", ""]])
+        b = self._block(2, [HEADER, ["02", "乙", "李四", ""]])
+        blocks = [a, b]
+        merge_continuations(blocks)
+        texts = [r[0] for r in blocks[0].rows]
+        self.assertEqual(texts, ["序号", "01", "02"])
+        self.assertEqual(sum(1 for r in blocks[0].rows if r[0] == "序号"), 1)
+
+    def test_three_page_chain_merges(self):
+        blocks = [self._block(p, [HEADER] + _rows(p, 2)) for p in (1, 2, 3)]
+        self.assertEqual(merge_continuations(blocks), 2)
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual((blocks[0].page_start, blocks[0].page_end), (1, 3))
+
+    def test_not_adjacent_does_not_merge(self):
+        blocks = [self._block(1, [HEADER] + _rows(1, 2)), self._block(3, [HEADER] + _rows(3, 2))]
+        self.assertEqual(merge_continuations(blocks), 0)
+        self.assertEqual(len(blocks), 2)
+
+    def test_different_header_does_not_merge(self):
+        blocks = [
+            self._block(1, [HEADER] + _rows(1, 2)),
+            self._block(2, [["编号", "名称", "负责人", "备注"]] + _rows(3, 2)),
+        ]
+        self.assertEqual(merge_continuations(blocks), 0)
+
+    def test_different_column_count_does_not_merge(self):
+        blocks = [
+            self._block(1, [HEADER] + _rows(1, 2)),
+            self._block(2, [HEADER[:3]] + _rows(3, 2, cols=3)),
+        ]
+        self.assertEqual(merge_continuations(blocks), 0)
+
+    def test_headerless_continuation_not_merged(self):
+        """没有重印表头的续页不猜：宁可两个表，也不把无关内容并进来。"""
+        blocks = [self._block(1, [HEADER] + _rows(1, 2)), self._block(2, _rows(3, 2))]
+        self.assertEqual(merge_continuations(blocks), 0)
+        self.assertEqual(len(blocks), 2)
+
+    def test_same_page_tables_not_merged(self):
+        blocks = [
+            self._block(1, [HEADER] + _rows(1, 2), start=1),
+            self._block(1, [HEADER] + _rows(3, 2), start=2),
+        ]
+        self.assertEqual(merge_continuations(blocks), 0)
+
+    def test_same_page_pair_then_next_page_not_merged(self):
+        """
+        真 bug 回归（2026-12-05 自检发现）：
+
+        第 1 页有两张独立表，第 2 页又一张，三张表头完全相同。
+        旧判据只看"页相邻 + 列数相同 + 表头相同"，会把第 1 页第二张
+        和第 2 页那张并成一块 —— 两张无关的表被拼在一起，数据直接错。
+        """
+        blocks = [
+            self._block(1, [HEADER] + _rows(1, 2), start=1),
+            self._block(1, [HEADER] + _rows(3, 2), start=2),
+            self._block(2, [HEADER] + _rows(5, 2), start=1),
+        ]
+        _mark_page_edges(blocks)
+        self.assertEqual(merge_continuations(blocks), 0)
+        self.assertEqual(len(blocks), 3)
+        # 三张表各自的数据必须都还在自己那一块里
+        self.assertEqual([r[0] for r in blocks[1].rows], ["序号", "03", "04"])
+        self.assertEqual([r[0] for r in blocks[2].rows], ["序号", "05", "06"])
+
+    def test_single_table_page_then_next_page_still_merges(self):
+        """收紧判据不能把正常的"整页一张表跨页"打死。"""
+        blocks = [
+            self._block(1, [HEADER] + _rows(1, 2)),
+            self._block(2, [HEADER] + _rows(3, 2)),
+        ]
+        _mark_page_edges(blocks)
+        self.assertEqual(merge_continuations(blocks), 1)
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].page_end, 2)
+
+
+class ConvertTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pdf2word_xlsx_pipe_")
+        reset_reservations()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _out(self, name="out.xlsx"):
+        return os.path.join(self.tmp, name)
+
+    def test_single_page_table(self):
+        pdf = _make_pdf(os.path.join(self.tmp, "one.pdf"), [[[HEADER] + _rows(1, 4)]])
+        stats = convert(pdf, self._out())
+        self.assertEqual(stats["tables"], 1)
+        self.assertEqual(stats["sheets"], 1)
+        self.assertEqual(stats["rows"], 5)
+        self.assertEqual(stats["data_rows"], 4)
+        self.assertEqual(stats["cols"], 4)
+        self.assertEqual(stats["sheet_titles"], ["第01页-表1"])
+        self.assertTrue(os.path.exists(stats["output"]))
+
+        wb = openpyxl.load_workbook(stats["output"])
+        ws = wb.worksheets[0]
+        self.assertEqual([c.value for c in ws[1]], HEADER)
+        self.assertEqual(ws["A2"].value, "01")  # 前导零保住了
+        self.assertEqual(ws.freeze_panes, "A2")
+
+    def test_two_tables_one_page_two_sheets(self):
+        data_a = [HEADER] + _rows(1, 3)
+        data_b = [["项目", "数量"], ["合计", "12"]]
+        pdf = _make_pdf(os.path.join(self.tmp, "two.pdf"), [[data_a, data_b]])
+        stats = convert(pdf, self._out())
+        self.assertEqual(stats["tables"], 2)
+        self.assertEqual(stats["sheets"], 2)
+        names = _sheet_names(stats["output"])
+        self.assertEqual(names, ["第01页-表1", "第01页-表2"])
+
+    def test_cross_page_repeated_header_merges_to_one_sheet(self):
+        pdf = _make_pdf(
+            os.path.join(self.tmp, "cross.pdf"),
+            [[[HEADER] + _rows(1, 5)], [[HEADER] + _rows(6, 4)]],
+        )
+        stats = convert(pdf, self._out())
+        self.assertEqual(stats["text_tables"], 2)  # 物理上两张
+        self.assertEqual(stats["merged_tables"], 1)
+        self.assertEqual(stats["tables"], 1)
+        self.assertEqual(stats["data_rows"], 9)
+        self.assertEqual(stats["sheet_titles"], ["第01-02页-表1"])
+        self.assertIn("合并", " ".join(stats["hints"]["messages"]))
+
+        wb = openpyxl.load_workbook(stats["output"])
+        ws = wb.worksheets[0]
+        self.assertEqual(ws.max_row, 10)  # 1 表头 + 9 数据
+        self.assertEqual(ws["A10"].value, "09")
+
+    def test_merge_can_be_disabled(self):
+        pdf = _make_pdf(
+            os.path.join(self.tmp, "cross2.pdf"),
+            [[[HEADER] + _rows(1, 3)], [[HEADER] + _rows(4, 2)]],
+        )
+        stats = convert(pdf, self._out(), merge=False)
+        self.assertEqual(stats["tables"], 2)
+        self.assertEqual(stats["merged_tables"], 0)
+        self.assertEqual(stats["sheet_titles"], ["第01页-表1", "第02页-表1"])
+
+    def test_headerless_continuation_stays_separate(self):
+        # 续页每行都填了备注，否则全空的列会被 clean_table 删掉，列数就对不上了
+        tail = [r[:3] + ["已核"] for r in _rows(4, 2)]
+        pdf = _make_pdf(
+            os.path.join(self.tmp, "nohead.pdf"),
+            [[[HEADER] + _rows(1, 3)], [tail]],
+        )
+        stats = convert(pdf, self._out())
+        self.assertEqual(stats["tables"], 2)
+        self.assertEqual(stats["merged_tables"], 0)
+        # 不合并，但要告诉用户"这里可能是同一张表"，并给出补救办法
+        self.assertEqual(stats["ambiguous_continuations"], 1)
+        self.assertIn("没有重印表头", " ".join(stats["hints"]["messages"]))
+
+    def test_two_unrelated_tables_not_flagged_ambiguous(self):
+        """不同列数的相邻表不该被误报成"可疑续表"，提示多了也是噪音。"""
+        pdf = _make_pdf(
+            os.path.join(self.tmp, "diff.pdf"),
+            [[[HEADER] + _rows(1, 2), [["项目", "数量"], ["合计", "3"]]]],
+        )
+        stats = convert(pdf, self._out())
+        self.assertEqual(stats["tables"], 2)
+        self.assertEqual(stats["ambiguous_continuations"], 0)
+
+    def test_no_table_raises(self):
+        pdf = _make_pdf(os.path.join(self.tmp, "empty.pdf"), [], extra_text_pages=2)
+        with self.assertRaises(NoTableFoundError) as ctx:
+            convert(pdf, self._out())
+        self.assertEqual(ctx.exception.code, "no_table")
+        self.assertFalse(os.path.exists(self._out()))
+
+    def test_no_table_counts_as_skipped(self):
+        """没表不该显示成红色"失败"，用户容易以为程序坏了。"""
+        self.assertEqual(status_for_error(NoTableFoundError("x")), STATUS_SKIPPED)
+
+    def test_pages_without_table_reported(self):
+        pdf = _make_pdf(
+            os.path.join(self.tmp, "mixed.pdf"),
+            [[[HEADER] + _rows(1, 2)]],
+            extra_text_pages=1,
+        )
+        stats = convert(pdf, self._out())
+        self.assertEqual(stats["pages_without_table"], 1)
+        self.assertIn("没有识别到表格", " ".join(stats["hints"]["messages"]))
+
+    def test_max_pages_limits_scan(self):
+        pdf = _make_pdf(
+            os.path.join(self.tmp, "limit.pdf"),
+            [[[HEADER] + _rows(1, 2)], [[HEADER] + _rows(3, 2)]],
+        )
+        stats = convert(pdf, self._out(), max_pages=1)
+        self.assertEqual(stats["pages"], 1)
+        self.assertEqual(stats["tables"], 1)
+        self.assertEqual(stats["sheet_titles"], ["第01页-表1"])
+
+    def test_cancel_raises_and_writes_nothing(self):
+        pdf = _make_pdf(os.path.join(self.tmp, "cancel.pdf"), [[[HEADER] + _rows(1, 3)]])
+        with self.assertRaises(CancelledError):
+            convert(pdf, self._out(), should_cancel=lambda: True)
+        self.assertFalse(os.path.exists(self._out()))
+
+    def test_progress_called_per_page(self):
+        calls = []
+        pdf = _make_pdf(
+            os.path.join(self.tmp, "prog.pdf"),
+            [[[HEADER] + _rows(1, 2)], [[HEADER] + _rows(3, 2)]],
+        )
+        convert(pdf, self._out(), on_progress=lambda cur, total, _s: calls.append((cur, total)))
+        self.assertEqual(calls, [(1, 2), (2, 2)])
+
+    def test_output_never_overwrites(self):
+        pdf = _make_pdf(os.path.join(self.tmp, "ov.pdf"), [[[HEADER] + _rows(1, 2)]])
+        target = self._out("same.xlsx")
+        convert(pdf, target)
+        reset_reservations()
+        second = convert(pdf, target)
+        self.assertNotEqual(second["output"], target)
+        self.assertTrue(os.path.exists(target))
+        self.assertTrue(os.path.exists(second["output"]))
+
+    def test_scan_source_flag_used_for_scanned_pages(self):
+        """扫描页走 OCR 路径，表来源标记为 scan —— 提示语靠它决定措辞。"""
+        self.assertEqual(SOURCE_SCAN, "scan")
+        self.assertEqual(SOURCE_TEXT, "text")
+
+
+PROSE = [
+    "各部门、各下属单位：",
+    "为全面掌握本年度工作推进情况，现就台账统计工作通知如下，请各单位高度重视。",
+    "一、数据必须真实完整，不得漏报错报，报送前须经本单位负责人审核签字。",
+    "请各单位于十二月二十日前报送至综合科，逾期未报的将予以通报。",
+    "特此通知。",
+    "综合科",
+    "2026 年 12 月 5 日",
+]
+
+
+class MixedContentTest(unittest.TestCase):
+    """
+    Excel 只装表格：同一页上的正文、标题、表说明、落款，一个字都不许进工作簿。
+
+    这是功能定位（不是缺陷），也是一条必须锁住的行为 —— 哪天取表逻辑被改动、
+    把正文顺带装了进去，用户就会拿到一张"表格里掺着通知正文"的怪文件：
+    列对不上、筛选没意义，而人还未必立刻发现。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        reset_reservations()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _out(self):
+        return os.path.join(self.tmp, "mix.xlsx")
+
+    def test_only_table_cells_exported(self):
+        pdf = _make_mixed_pdf(
+            os.path.join(self.tmp, "mix.pdf"), [HEADER] + _rows(1, 5), PROSE
+        )
+        stats = convert(pdf, self._out())
+
+        wb = openpyxl.load_workbook(stats["output"])
+        self.assertEqual(len(wb.worksheets), 1)
+        ws = wb.worksheets[0]
+        # 只有表头 + 5 行数据，4 列；正文一行都没挤进来
+        self.assertEqual((ws.max_row, ws.max_column), (6, 4))
+
+        cells = [str(c.value) for row in ws.iter_rows() for c in row if c.value is not None]
+        joined = " ".join(cells)
+        for kw in ("各部门", "特此通知", "综合科", "台账报送情况", "关于做好"):
+            self.assertNotIn(kw, joined, f"正文「{kw}」不该出现在 Excel 里")
+        # 反过来：表格内容不能因为过滤而丢
+        self.assertIn("单位名称", cells)
+        self.assertIn("单位03", cells)
+
+    def test_mixed_page_is_reported(self):
+        """导了表、但也扔了正文，必须告诉用户扔了 —— 不然他以为这本 Excel 是全文。"""
+        pdf = _make_mixed_pdf(
+            os.path.join(self.tmp, "mix2.pdf"), [HEADER] + _rows(1, 3), PROSE
+        )
+        stats = convert(pdf, self._out())
+        self.assertEqual(stats["mixed_pages"], 1)
+        self.assertGreaterEqual(stats["dropped_chars"], 30)
+        self.assertIn("正文或标题", " ".join(stats["hints"]["messages"]))
+
+    def test_table_only_page_not_flagged(self):
+        """纯表格页不许报"有正文没导"：页面上那点标题页码不够格。"""
+        pdf = _make_pdf(os.path.join(self.tmp, "pure.pdf"), [[[HEADER] + _rows(1, 5)]])
+        stats = convert(pdf, self._out())
+        self.assertEqual(stats["mixed_pages"], 0)
+        self.assertNotIn("正文或标题", " ".join(stats["hints"]["messages"]))
+
+
+class ProseOnlyTest(unittest.TestCase):
+    """整页都是正文、没有表：仍然必须拒绝，且不产生文件。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        reset_reservations()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_prose_only_pdf_refused(self):
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfgen import canvas
+
+        _register_font()
+        page_w, page_h = A4
+        pdf = os.path.join(self.tmp, "prose.pdf")
+        c = canvas.Canvas(pdf, pagesize=A4)
+        c.setFont("STSong-Light", 15)
+        c.drawString(55, page_h - 55, "关于做好台账统计工作的通知")
+        # 逐字两端对齐地画：公文正文每行等宽，这是最容易被误判成表格的形态
+        c.setFont("STSong-Light", 10.5)
+        y = page_h - 90
+        for line in PROSE:
+            w = pdfmetrics.stringWidth(line, "STSong-Light", 10.5)
+            gap = (page_w - 110 - w) / max(len(line) - 1, 1)
+            x = 55.0
+            for ch in line:
+                c.drawString(x, y, ch)
+                x += pdfmetrics.stringWidth(ch, "STSong-Light", 10.5) + gap
+            y -= 21
+        c.showPage()
+        c.save()
+
+        out = os.path.join(self.tmp, "prose.xlsx")
+        with self.assertRaises(NoTableFoundError):
+            convert(pdf, out)
+        self.assertFalse(os.path.exists(out))
+
+
+if __name__ == "__main__":
+    unittest.main()

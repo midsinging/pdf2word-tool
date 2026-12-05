@@ -1,0 +1,19 @@
+# PDF 转 Word —— 运行时依赖
+#
+# 许可约束：全链路禁用 AGPL 组件（不引入 PyMuPDF / pdf2docx / MinerU）。
+# 下列依赖均为 MIT / BSD / Apache-2.0 / LGPL / HPND，可随安装包分发。
+#
+# 版本为 2026-12-05 本机实测通过的版本。
+
+pdfplumber==0.11.11          # MIT      PDF 解析（文字、坐标、表格线）
+pypdfium2==5.15.2            # BSD-3 / Apache-2.0  页面渲染为位图，供 OCR 使用
+pypdf==7.2.0                 # BSD-3    页面级拆分/写出 PDF（不经过 OCR，不触碰 AGPL）
+rapidocr-onnxruntime==1.2.3  # Apache-2.0  OCR，模型源自 PaddleOCR 官方
+python-docx==1.2.0           # MIT      写出 docx
+openpyxl==3.1.5              # MIT      写出 xlsx（PDF 转 Excel）
+numpy==2.5.5                 # BSD-3    图像数组处理
+pillow==13.0.0               # HPND     图像对象转换
+PySide6==6.12.1              # LGPL     桌面界面（main_window / worker 必需）
+
+# 说明：PySide6 原先只是注释登记者，但界面早已是交付物的一部分，
+# 按本文件建环境会直接 ImportError，故转为正式依赖（2026-12-05 修正）。

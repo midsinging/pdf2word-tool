@@ -1,0 +1,67 @@
+PDF 工具 · 第三方组件与许可声明
+版本 {VERSION}
+======================================================================
+
+本程序是本地离线桌面工具，随包分发下列开源组件。各组件的著作权归其作者
+所有，本程序只以「依赖」方式使用，未修改其源代码（PyInstaller 打包时会
+把解释器与模块一并装入 _internal 目录）。
+
+一、版权与许可一览
+----------------------------------------------------------------------
+组件                       版本        许可
+----------------------------------------------------------------------
+PySide6                    6.12.1      LGPL-3.0（另可选 GPL-2.0/3.0 或商业许可）
+shiboken6                  6.12.1      LGPL-3.0（另可选 GPL-2.0/3.0 或商业许可）
+pdfplumber                 0.11.11     MIT
+pdfminer.six               20260107    MIT
+pypdfium2                  5.15.2      Apache-2.0 / BSD-3-Clause（含 PDFium 依赖许可）
+pypdf                      7.2.0       BSD-3-Clause
+rapidocr-onnxruntime       1.2.3       Apache-2.0（OCR 模型源自 PaddleOCR，Apache-2.0）
+onnxruntime                1.32.0      MIT
+python-docx                1.2.0       MIT
+openpyxl                   3.1.5       MIT
+numpy                      2.5.5       BSD-3-Clause（另含 0BSD / MIT / Zlib / CC0-1.0 部分）
+Pillow                     13.0.0      MIT-CMU（HPND 类）
+lxml                       6.2.1       BSD-3-Clause
+cryptography               51.0.1      Apache-2.0 或 BSD-3-Clause
+
+说明：以上为运行时直接依赖及其关键传递依赖。完整的传递依赖清单可查看
+_internal 目录下的 *.dist-info（含版本与许可元数据），部分组件在该目录下
+自带 licenses/ 子目录，内含许可原文。
+
+二、明确未使用的组件（许可风险，全程回避）
+----------------------------------------------------------------------
+· PyMuPDF / fitz —— AGPL-3.0 或 Artifex 商业许可。AGPL 要求衍生作品同样
+  以 AGPL 开源，与本程序的分发方式冲突，故全链路不使用。
+· pdf2docx —— 自身为 MIT，但运行时依赖 PyMuPDF，同样受限，不使用。
+· MinerU / magic-pdf —— 依赖链含 AGPL 组件，不使用。
+结论：本程序不含任何 AGPL 代码。
+
+三、关于 PySide6（LGPL-3.0）的说明
+----------------------------------------------------------------------
+PySide6 与 shiboken6 采用 LGPL-3.0（也可按 GPL 或商业许可使用）。本程序按
+LGPL-3.0 使用它们，并作以下声明：
+
+1. 本程序以 LGPL-3.0 方式使用 PySide6，未对其源代码作任何修改。
+2. 若你需要以修改后的 PySide6 替换本程序内的版本，可从 Qt 官方获取对应
+   版本（6.12.1）的源代码，按 Qt for Python 的构建说明自行编译；本程序的
+   界面代码不依赖任何私有补丁，替换上游同版本库不影响功能。
+3. LGPL-3.0 许可全文见 https://www.gnu.org/licenses/lgpl-3.0.txt ，
+   Qt 的 LGPL 使用说明见 https://www.qt.io/licensing/open-source-lgpl-obligations 。
+4. 本程序不使用 Qt 的商业模块，也不包含 Qt 的闭源插件。
+
+四、其他组件许可全文的获取
+----------------------------------------------------------------------
+MIT / BSD / Apache-2.0 许可均要求保留版权声明与许可文本，全文可从下列
+官方地址获取，或查看 _internal 下对应 *.dist-info 附带的许可文件：
+
+· MIT：https://opensource.org/license/mit
+· BSD-3-Clause：https://opensource.org/license/bsd-3-clause
+· Apache-2.0：https://www.apache.org/licenses/LICENSE-2.0
+· LGPL-3.0：https://www.gnu.org/licenses/lgpl-3.0.txt
+
+五、免责
+----------------------------------------------------------------------
+本程序按「现状」提供，不对转换结果的准确性作任何担保。扫描件识别结果
+可能包含错误，涉及金额、身份信息、法律条款的内容请务必对照原件核对。
+本文件是组件许可告知，不构成法律意见；如用于商业分发，建议由法务复核。

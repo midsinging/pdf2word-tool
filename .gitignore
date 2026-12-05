@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 构建产物
+build/
+dist/
+Output/
+*.spec.bak
+
+# 样本：合成件由脚本生成，真实文件与下载件不入库（可能含个人信息或版权）
+samples/generated/
+samples/big/
+samples/real/
+samples/_dl/
+samples/acceptance_out/
+samples/xlsx_acceptance_out/
+samples/manifest.json
+samples/acceptance_report.json
+samples/xlsx_acceptance_report.json
+
+# 本机真实文件路径（含用户名、车牌、政务文件名等，绝不入库）
+local_samples.json
+
+# 自检临时输出
+_regression_out*/
+_selftest_out*/
+selftest_report.json
+
+# 杂项
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 仓库备份单文件
+*.bundle

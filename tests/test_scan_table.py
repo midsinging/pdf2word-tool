@@ -1,0 +1,179 @@
+# -*- coding: utf-8 -*-
+"""扫描件表格重建测试（一期：带框表格）。
+
+样本用 cv2 现画：白底 + 横竖线，不依赖任何外部图片，
+所以判据是确定的——"画了几行几列，就得认出几行几列"。
+"""
+
+from __future__ import annotations
+
+import unittest
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from pdf2word.core.scan_table import (
+    count_lines,
+    detect_grid,
+    estimate_skew,
+    fill_cells,
+    rebuild_table,
+)
+
+W, H = 1200, 1600
+X0, Y0 = 100, 120
+COL_W, ROW_H = 130, 60
+COLS, ROWS = 8, 10
+
+
+def _grid_image(cols=COLS, rows=ROWS, skew_deg=0.0) -> Image.Image:
+    img = np.full((H, W), 255, dtype=np.uint8)
+    for c in range(cols + 1):
+        x = X0 + c * COL_W
+        cv2.line(img, (x, Y0), (x, Y0 + rows * ROW_H), 0, 2)
+    for r in range(rows + 1):
+        y = Y0 + r * ROW_H
+        cv2.line(img, (X0, y), (X0 + cols * COL_W, y), 0, 2)
+    if skew_deg:
+        m = cv2.getRotationMatrix2D((W / 2, H / 2), skew_deg, 1.0)
+        img = cv2.warpAffine(img, m, (W, H), borderValue=255)
+    return Image.fromarray(img)
+
+
+def _items(rows=ROWS, cols=COLS):
+    """在每个格子里放一个文本块，居中。"""
+    out = []
+    for r in range(rows):
+        for c in range(cols):
+            cx = X0 + c * COL_W + COL_W / 2
+            cy = Y0 + r * ROW_H + ROW_H / 2
+            out.append(
+                {
+                    "text": f"r{r}c{c}",
+                    "score": 0.95,
+                    "x0": cx - 30,
+                    "x1": cx + 30,
+                    "top": cy - 12,
+                    "bottom": cy + 12,
+                }
+            )
+    return out
+
+
+class DetectGridTest(unittest.TestCase):
+    def test_grid_shape(self):
+        grid, reason, counts = detect_grid(_grid_image())
+        self.assertIsNotNone(grid, msg=reason)
+        self.assertEqual(grid.cols, COLS)
+        self.assertEqual(grid.rows, ROWS)
+        self.assertEqual(counts, (ROWS + 1, COLS + 1))
+
+    def test_blank_page_has_no_grid(self):
+        blank = Image.fromarray(np.full((H, W), 255, dtype=np.uint8))
+        grid, reason, _ = detect_grid(blank)
+        self.assertIsNone(grid)
+        self.assertEqual(reason, "no_grid")
+
+    def test_skew_is_reported(self):
+        img = _grid_image(skew_deg=3.0)
+        grid, reason, _ = detect_grid(img)
+        # 3 度倾斜要么认不出网格、要么认出来是错的；两种都必须给出"倾斜"信号
+        self.assertGreater(abs(estimate_skew(np.asarray(img.convert("L")))), 1.5)
+
+    def test_dense_text_is_not_a_table(self):
+        """密集文字被形态学当成线，是实测过的假网格来源（F 红头公文两页）。"""
+        img = np.full((H, W), 255, dtype=np.uint8)
+        for r in range(60):
+            cv2.line(img, (80, 60 + r * 25), (1100, 60 + r * 25), 0, 1)
+        pil = Image.fromarray(img)
+        result = rebuild_table(pil, _items())
+        self.assertFalse(result.ok)
+
+
+class FillCellsTest(unittest.TestCase):
+    def test_text_lands_in_right_cells(self):
+        grid, _, _ = detect_grid(_grid_image())
+        table, inside = fill_cells(grid, _items())
+        self.assertEqual(inside, ROWS * COLS)
+        self.assertEqual(table[0][0], "r0c0")
+        self.assertEqual(table[ROWS - 1][COLS - 1], f"r{ROWS - 1}c{COLS - 1}")
+
+    def test_multiple_items_in_one_cell_are_joined(self):
+        grid, _, _ = detect_grid(_grid_image())
+        cx, cy = 100 + 65, 120 + 30
+        items = [
+            {"text": "第一个", "score": 1, "x0": cx - 40, "x1": cx - 5, "top": cy - 10, "bottom": cy + 10},
+            {"text": "第二个", "score": 1, "x0": cx + 5, "x1": cx + 40, "top": cy - 10, "bottom": cy + 10},
+        ]
+        table, inside = fill_cells(grid, items)
+        self.assertEqual(inside, 2)
+        self.assertEqual(table[0][0], "第一个第二个")
+
+    def test_item_center_keeps_merged_content_in_one_cell(self):
+        """合并单元格：跨格文字按中心点落在左格，右格留空 —— 内容不丢，关系不还原。"""
+        grid, _, _ = detect_grid(_grid_image())
+        cx = 100 + 65 + 30  # 骑在两列交界附近但偏左
+        item = [{"text": "合并格内容", "score": 1, "x0": cx - 60, "x1": cx + 20, "top": 130, "bottom": 160}]
+        table, _ = fill_cells(grid, item)
+        self.assertEqual(table[0][0], "合并格内容")
+        self.assertEqual(table[0][1], "")
+
+
+class RebuildTableTest(unittest.TestCase):
+    def test_bordered_table_is_rebuilt(self):
+        result = rebuild_table(_grid_image(), _items())
+        self.assertTrue(result.ok, msg=result.reason)
+        self.assertEqual(len(result.rows), ROWS)
+        self.assertEqual(len(result.rows[0]), COLS)
+        self.assertEqual(result.consumed, ROWS * COLS)
+        self.assertFalse(result.likely and not result.ok)
+
+    def test_too_few_text_is_skipped_silently(self):
+        result = rebuild_table(_grid_image(), _items()[:2])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "too_few_text")
+        self.assertFalse(result.likely, msg="文字太少不该惊动用户")
+
+    def test_blank_page_is_not_likely_table(self):
+        blank = Image.fromarray(np.full((H, W), 255, dtype=np.uint8))
+        result = rebuild_table(blank, _items())
+        self.assertFalse(result.ok)
+        self.assertFalse(result.likely)
+
+    def test_skewed_table_is_refused_with_likely_flag(self):
+        result = rebuild_table(_grid_image(skew_deg=3.0), _items())
+        self.assertFalse(result.ok)
+        self.assertTrue(result.likely, msg="看得出是表，只是歪了 —— 要提示用户")
+        self.assertIn("skewed", result.reason)
+
+    def test_empty_image_does_not_raise(self):
+        tiny = Image.new("L", (50, 50), 255)
+        result = rebuild_table(tiny, _items())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "image_too_small")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class RotationDetectionTest(unittest.TestCase):
+    """
+    真实场景：横排表格被竖着扫进竖版页面（一份旋转扫描的公文第 5 页
+    实测 12 横 / 24 竖），必须先转正才谈得上重建。
+    这里只测"方向可被行数判断"，方向选择本身依赖 OCR，见 scanpage._probe_angle。
+    """
+
+    def test_line_counts_swap_after_rotate(self):
+        upright = _grid_image()
+        h_u, v_u = count_lines(upright)
+        self.assertGreater(h_u, v_u, msg="正常表格：横线应多于竖线")
+
+        sideways = upright.rotate(-90, expand=True)
+        h_s, v_s = count_lines(sideways)
+        self.assertGreater(v_s, h_s, msg="旋转 90° 后：竖线应多于横线")
+
+    def test_blank_page_has_no_lines(self):
+        blank = Image.fromarray(np.full((H, W), 255, dtype=np.uint8))
+        self.assertEqual(count_lines(blank), (0, 0))
