@@ -7,11 +7,13 @@ docx 写出层：把段落与表格数据落成 python-docx 对象。
 
 from __future__ import annotations
 
+import io
+
 from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.shared import Pt, RGBColor
+from docx.shared import Emu, Pt, RGBColor
 
 from ..infra.textsafe import clean_text
 
@@ -23,6 +25,9 @@ ALIGN_MAP = {
 
 # 表格统一字号
 TABLE_FONT_SIZE = 9
+
+# 1pt = 12700 EMU（Word 内部单位）；PDF 的坐标单位也是 pt，所以换算就是乘这个数
+EMU_PER_PT = 12700
 
 
 def new_document() -> Document:
@@ -142,3 +147,68 @@ def write_table_title(doc, title: str, stats: dict) -> None:
     run.font.size = Pt(12)
     run.font.bold = True
     stats["table_titles_recovered"] += 1
+
+
+def content_width(doc, page_width: float):
+    """
+    当前节的正文宽度（pt）= 页宽 − 左右页边距，以及左右边距本身。
+
+    插图按 bbox 等比换算；比正文宽就缩到正文宽，否则会顶出纸张右边缘
+    （Word 不会自动缩，只会让图压在页边距上甚至被裁掉）。
+    """
+    sec = doc.sections[-1]
+    left = sec.left_margin.pt if sec.left_margin is not None else 72.0
+    right = sec.right_margin.pt if sec.right_margin is not None else 72.0
+    return max(page_width - left - right, 20.0), left, right
+
+
+def write_image(doc, item: dict, stats: dict, page_width: float) -> bool:
+    """
+    把一张图写进 Word：单独成段（inline 图占一行），按 bbox 1:1 换算。
+
+    为什么不浮动定位：绝对定位把图的锚点钉在段落上，用户一改字、一删段，
+    图就跑到别处；可编辑性比"贴得像原件"重要得多（开工手册 13.3 第 3 条）。
+    """
+    w_pt, h_pt = float(item["w"]), float(item["h"])
+    if w_pt <= 0 or h_pt <= 0:
+        _skip_image(stats, "too_small")
+        return False
+
+    avail, left_margin, right_margin = content_width(doc, page_width)
+    scale = min(1.0, avail / w_pt)
+
+    p = doc.add_paragraph()
+    pf = p.paragraph_format
+    pf.space_before = Pt(4)
+    pf.space_after = Pt(4)
+
+    # 居中还是靠左：看 bbox 左右留白是否对称 —— 正文宽度内居中插的图，
+    # 左留白 ≈ 右留白；贴着左边距的（正文旁的小图标/流程图）留白差得远。
+    left_gap = float(item["x0"]) - left_margin
+    right_gap = (page_width - right_margin) - float(item["x1"])
+    if abs(left_gap - right_gap) <= max(6.0, w_pt * 0.05):
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    else:
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+    run = p.add_run()
+    try:
+        run.add_picture(
+            io.BytesIO(item["data"]),
+            width=Emu(int(round(w_pt * scale * EMU_PER_PT))),
+            height=Emu(int(round(h_pt * scale * EMU_PER_PT))),
+        )
+    except Exception:
+        # 一张坏图不能废掉整份文件：把空段落一起撤掉，记账后继续
+        p._element.getparent().remove(p._element)
+        _skip_image(stats, "write_error")
+        return False
+
+    stats["images_added"] += 1
+    return True
+
+
+def _skip_image(stats: dict, reason: str) -> None:
+    """记一次跳过（按原因分档，提示语要报给用户）。"""
+    reasons = stats.setdefault("image_skip_reasons", {})
+    reasons[reason] = reasons.get(reason, 0) + 1

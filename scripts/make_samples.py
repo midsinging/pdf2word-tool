@@ -230,10 +230,10 @@ def make_with_images(path: str, pages: int = 4) -> dict:
         "category": "含图片文档",
         "origin": "generated",
         "pages": pages,
-        "note": "每页正文两段 + 一张合成柱状图 + 图注",
+        "note": "每页正文两段 + 一张合成柱状图（520×300px / 190pt 高）+ 图注",
         "expect": {
-            "auto_check": "tables 计数须为 0（图片不能被误判成表格）；[Tnn] 编号顺序递增",
-            "hard_fail": "把插图识别成表格，或段落被图片截断",
+            "auto_check": "tables 计数须为 0；每页 1 张、共 4 张 inline 图，宽高与 PDF bbox 差 ≤2%；[Tnn] 编号顺序递增",
+            "hard_fail": "把插图识别成表格、段落被图片截断，或插图数量/尺寸不对",
         },
     }
 

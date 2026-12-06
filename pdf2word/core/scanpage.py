@@ -16,8 +16,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from .docx_writer import write_paragraph, write_table
+from .docx_writer import write_image, write_paragraph, write_table
 from .layout import merge_lines
+from .scan_images import _inside_ratio, find_scan_pictures
 from .scan_table import count_lines, estimate_skew, find_grids, rebuild_table
 from .textpage import guess_align
 
@@ -702,7 +703,8 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
             stats["scan_table_failed"][key] = stats["scan_table_failed"].get(key, 0) + 1
 
     if not tables:
-        return _wrap(_paras_from_items(strong, stats, img_w))
+        out = _wrap(_paras_from_items(strong, stats, img_w))
+        return _with_pictures(out, strong, items, pil, [], stats)
 
     # 表之间、表前后的文字各成一段落组：不能跨表聚行，否则表上表下会被合成一段
     out = []
@@ -715,6 +717,53 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
         cursor = bottom + 2
     tail = [d for d in strong if d["top"] >= cursor]
     out.extend(_wrap(_paras_from_items(tail, stats, img_w)))
+    table_boxes = [t.grid.bbox for t in tables] + [h.bbox for h, _r, _c in hits]
+    return _with_pictures(out, strong, items, pil, table_boxes, stats)
+
+
+def _with_pictures(out, strong, items, pil, table_boxes, stats) -> list:
+    """
+    把扫描件里的照片/印章插进内容流，并剔掉"落在图里"的文字行。
+
+    为什么要剔：一张照片被裁进 Word 后，里面的字已经在图上了；OCR 再把同一批字
+    输出一遍就是双份，用户看到的是一段字跟着一张同样内容的图，版面立刻乱。
+    代价是这些字变成了图片，不能再编辑 —— 这是"扫描件里的图要不要"必然的取舍，
+    主人已明确要（主要场景就是扫描件）。
+    """
+    pics, _kept = find_scan_pictures(pil, strong, table_boxes, stats, mask_items=items)
+    if not pics:
+        return out
+
+    covered = []
+    for pic in pics:
+        covered.extend([d for d in strong if _inside_ratio(d, pic["box"]) >= 0.7])
+    if covered:
+        out = [it for it in out if not (it["kind"] == "para" and it["para"] in covered)]
+        # 段落是聚行后的合成体，逐条再查一遍：合成段的 y 落进图里的也去掉
+        out = [
+            it
+            for it in out
+            if not (
+                it["kind"] == "para"
+                and any(_inside_ratio({"x0": it["para"]["x0"], "x1": it["para"]["x1"],
+                                       "top": it["para"]["top"], "bottom": it["para"]["bottom"]},
+                                      pic["box"]) >= 0.7 for pic in pics)
+            )
+        ]
+
+    for pic in sorted(pics, key=lambda p: p["box"][1]):
+        x0, top, x1, bottom = pic["rect"]
+        item = {
+            "kind": "image",
+            "data": pic["data"],
+            "w": (x1 - x0) / RENDER_SCALE,
+            "h": (bottom - top) / RENDER_SCALE,
+            "x0": x0 / RENDER_SCALE,
+            "x1": x1 / RENDER_SCALE,
+            "y": top,
+        }
+        pos = next((k for k, it in enumerate(out) if it["y"] > top), len(out))
+        out.insert(pos, item)
     return out
 
 
@@ -739,6 +788,9 @@ def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict, sections=None
         if item["kind"] == "para":
             write_paragraph(doc, item["para"], stats, img_w)
             stats["ocr_lines"] += item["para"].get("line_count", 1)
+        elif item["kind"] == "image":
+            # 图块的 w/h/x0 已经换算成 pt，页宽也要给 pt（渲染图是 pt*RENDER_SCALE）
+            write_image(doc, item, stats, img_w / RENDER_SCALE)
         else:
             write_table(doc, item["rows"], stats, merges=item.get("merges"))
     return landscape

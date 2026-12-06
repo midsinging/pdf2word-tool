@@ -18,6 +18,7 @@ import time
 from typing import Callable, Optional
 
 import pdfplumber
+import pypdf
 import pypdfium2 as pdfium
 
 from ..infra.errors import CancelledError, CorruptedPdfError, Pdf2WordError
@@ -65,12 +66,22 @@ def new_stats() -> dict:
         "deskewed_pages": 0,
         "deskew_angles": [],
         "landscape_pages": 0,
+        # 插图（3 期）：文字版的内嵌图 + 扫描件里的照片/印章
+        "images_added": 0,
+        "images_skipped": 0,
+        "image_skip_reasons": {},
+        "scan_photos": 0,
+        "scan_seals": 0,
     }
 
 
 def _finalize_stats(stats: dict, seconds: float) -> dict:
     """把原始累积数据压缩成可读的汇总。"""
     stats["seconds"] = round(seconds, 2)
+
+    # 跳过数是各原因的合计：取图阶段与写出阶段都往同一个字典里记，
+    # 一处一处加容易漏（写出失败也算跳过）。
+    stats["images_skipped"] = sum((stats.get("image_skip_reasons") or {}).values())
 
     decisions = stats.pop("merge_decisions", [])
     stats["merge_yes"] = sum(1 for d in decisions if d[2])
@@ -104,6 +115,42 @@ def _media_landscape(page) -> bool:
     return w > h
 
 
+class PageImageSource:
+    """
+    按需打开 pypdf，按页取内嵌图的原始字节（pdfplumber 只给位置，不给字节）。
+
+    为什么要"按需"：pypdf 解析全文件的交叉引用有成本，纯文字、无图的件
+    （公文正文、纯表格）不该为插图多付这份钱。开不了/解不了就整体放弃插图，
+    转换照常完成 —— 插图是锦上添花，不能变成新的失败点。
+    """
+
+    def __init__(self, pdf_path: str, password: Optional[str] = None):
+        self._path = pdf_path
+        self._password = password
+        self._reader = None
+        self._failed = False
+
+    def page(self, index: int):
+        if self._failed:
+            return None
+        if self._reader is None:
+            try:
+                reader = pypdf.PdfReader(self._path)
+                if getattr(reader, "is_encrypted", False):
+                    if not self._password:
+                        raise ValueError("加密件未提供密码")
+                    reader.decrypt(self._password)
+                self._reader = reader
+            except Exception:
+                self._failed = True
+                return None
+        try:
+            return self._reader.pages[index]
+        except Exception:
+            self._failed = True
+            return None
+
+
 def convert(
     pdf_path: str,
     out_path: str,
@@ -130,6 +177,7 @@ def convert(
     doc = new_document()
     # 横版页（转正后含横版表格的扫描件）进横节，竖版页进竖节，见 PageSections
     sections = PageSections(doc)
+    image_src = PageImageSource(pdf_path, password)
 
     # pdfium 必须开在 try 之内：预检用的是 pdfplumber，pdfplumber 能开不代表
     # pdfium 也能开。放在 try 外时，pdfium 的异常不会被包装成 CorruptedPdfError，
@@ -159,7 +207,9 @@ def convert(
                     stats["text_pages"] += 1
                     landscape = _media_landscape(page)
                     sections.begin(landscape)
-                    convert_text_page(page, doc, stats, mode)
+                    # 有图才去开 pypdf：纯文字件不为插图多付解析成本
+                    pdf_page = image_src.page(i) if page.images else None
+                    convert_text_page(page, doc, stats, mode, pdf_page=pdf_page)
                 if landscape:
                     stats["landscape_pages"] += 1
     except Pdf2WordError:

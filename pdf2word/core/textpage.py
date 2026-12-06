@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from docx.shared import RGBColor
 
-from .docx_writer import write_paragraph, write_table, write_table_title
+from .docx_writer import write_image, write_paragraph, write_table, write_table_title
+from .images import page_images
 from .layout import find_tables_robust, fix_table, merge_lines
 
 # 判定为扫描页的字符数阈值
@@ -227,15 +228,18 @@ def color_of(line):
     return None
 
 
-def text_page_items(page, stats: dict, mode: str = "layout") -> list:
+def text_page_items(page, stats: dict, mode: str = "layout", pdf_page=None) -> list:
     """
-    一页文字版 PDF -> 有序内容流（段落 / 表标题 / 表格），Word 与 Excel 共用。
+    一页文字版 PDF -> 有序内容流（段落 / 表标题 / 表格 / 图片），Word 与 Excel 共用。
 
     mode="text"（仅提取文字）：不找表，所有文字按阅读序出段落。适合排版极复杂、
     只要文字内容的件；表格会散成文字行，但不会有"认错的表"。
 
+    pdf_page：传入 pypdf 的同一页才会取内嵌图（只有 Word 需要插图，
+    Excel 侧不传，保持"内容流里没有图片项"）。
+
     顺序：单栏按 y 排（正文、表、表下说明天然交错）；双栏保持"先左栏后右栏"
-    的阅读序，表格按 y 插到段落之间 —— 双栏的段落 y 值是来回跳的，按 y 排会读乱。
+    的阅读序，表格与图片按 y 插到段落之间 —— 双栏的段落 y 值是来回跳的，按 y 排会读乱。
     """
     pw = page.width
 
@@ -309,23 +313,41 @@ def text_page_items(page, stats: dict, mode: str = "layout") -> list:
 
     para_items = [{"kind": "para", "para": p, "y": p["top"]} for p in paras]
 
+    # 4) 内嵌图：只取文字版页面的 XObject，扫描件整页位图不走这条路（13.4）
+    image_items = []
+    if pdf_page is not None:
+        for fig in page_images(page, pdf_page, table_bboxes, stats.setdefault("image_skip_reasons", {})):
+            image_items.append(
+                {
+                    "kind": "image",
+                    "data": fig["data"],
+                    "w": fig["w"],
+                    "h": fig["h"],
+                    "x0": fig["x0"],
+                    "x1": fig["x1"],
+                    "y": fig["top"],
+                }
+            )
+
     if cols:
-        # 双栏：段落顺序就是阅读顺序，不能重排；表按 y 插进去
+        # 双栏：段落顺序就是阅读顺序，不能重排；表与图按 y 插进去
         items = list(para_items)
-        for tbl in sorted(table_items, key=lambda d: d["y"]):
-            pos = next((k for k, it in enumerate(items) if it["y"] > tbl["y"]), len(items))
-            items.insert(pos, tbl)
+        for extra in sorted(table_items + image_items, key=lambda d: d["y"]):
+            pos = next((k for k, it in enumerate(items) if it["y"] > extra["y"]), len(items))
+            items.insert(pos, extra)
         return items
 
-    return sorted(para_items + table_items, key=lambda d: d["y"])
+    return sorted(para_items + table_items + image_items, key=lambda d: d["y"])
 
 
-def convert_text_page(page, doc, stats: dict, mode: str = "layout") -> None:
-    """转换一页文字版 PDF。"""
+def convert_text_page(page, doc, stats: dict, mode: str = "layout", pdf_page=None) -> None:
+    """转换一页文字版 PDF。pdf_page 传入时插图（Word 路径），不传则纯文字。"""
     pw = page.width
-    for item in text_page_items(page, stats, mode):
+    for item in text_page_items(page, stats, mode, pdf_page=pdf_page):
         if item["kind"] == "para":
             write_paragraph(doc, item["para"], stats, pw)
+        elif item["kind"] == "image":
+            write_image(doc, item, stats, pw)
         elif item["kind"] == "title":
             write_table_title(doc, item["text"], stats)
         else:

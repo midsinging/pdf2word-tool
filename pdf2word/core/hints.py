@@ -155,11 +155,50 @@ def _level_of(stats: dict) -> str:
     return LEVEL_OK
 
 
+def _image_messages(stats: dict) -> List[str]:
+    """
+    插图的提示语。
+
+    插图是"用户能直接看出来缺了东西"的一项，所以插了几张、跳过几张、
+    为什么跳过都要说清楚。跳到原因用同一个标签表，避免这里自创说法。
+    """
+    from .images import REASON_LABELS
+
+    added = stats.get("images_added", 0) or 0
+    photos = stats.get("scan_photos", 0) or 0
+    seals = stats.get("scan_seals", 0) or 0
+    reasons = stats.get("image_skip_reasons") or {}
+    skipped = sum(reasons.values())
+
+    messages: List[str] = []
+    if added:
+        messages.append(
+            f"已插入 {added} 张图片（按原文位置顺序单独成行，压缩后嵌入），"
+            "请核对位置与清晰度是否够用。"
+        )
+    if photos or seals:
+        detail = "、".join(
+            part for part in (f"{photos} 张照片" if photos else "", f"{seals} 个印章" if seals else "") if part
+        )
+        messages.append(
+            f"扫描件里识别出并插入了 {detail}（压缩为 JPEG，细节会比原件略糊），"
+            "识别依据是「成块的非文字区域 / 红色印章」，请重点核对有没有该插没插、或把版面装饰当成了图。"
+        )
+    if skipped:
+        detail = "、".join(
+            f"{REASON_LABELS.get(k, k)} {v} 张" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])
+        )
+        messages.append(f"另有 {skipped} 张图未插入（{detail}），需要的话请从原件复制。")
+    return messages
+
+
 def build_hints(stats: dict) -> Hints:
     """根据转换统计生成分档提示。"""
     scanned = stats.get("scanned_pages", 0) or 0
+    images = _image_messages(stats)
     if scanned <= 0:
-        return Hints(level=LEVEL_NONE, messages=[])
+        # 文字版：除了插图以外不提示（插图也要说，用户会数图）
+        return Hints(level=LEVEL_NONE, messages=images)
 
     ocr_avg = stats.get("ocr_avg")
     photo = stats.get("photo_avg")
@@ -211,6 +250,7 @@ def build_hints(stats: dict) -> Hints:
             "Word 里这几页已按横版页面排版（页面横放），请核对页面方向。"
         )
 
+    messages.extend(images)
     return Hints(level=level, messages=messages)
 
 

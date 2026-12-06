@@ -135,16 +135,48 @@ def check_mixed_text_table(docx_path: str, info: dict) -> dict:
 
 
 def check_with_images(docx_path: str, info: dict) -> dict:
+    """
+    图文混排：图片要真插进去、数量与尺寸对得上，且不能被误判成表格。
+
+    判据（开工手册 13.6）：每页 1 张、共 4 张 inline 图；宽高与 PDF bbox 差 ≤2%。
+    尺寸用 pt 比对 —— pdfplumber 的 bbox 单位就是 pt，1:1 换算时差多少一目了然。
+    """
+    import pdfplumber
+    from docx import Document
+
     paragraphs, tables = _docx_text(docx_path)
     seq = _mark_order(paragraphs)
     bad = _monotonic_violations(seq)
+
+    doc = Document(docx_path)
+    shapes = [(doc.inline_shapes[i].width.pt, doc.inline_shapes[i].height.pt) for i in range(len(doc.inline_shapes))]
+
+    expected = []
+    with pdfplumber.open(_resolve(info["file"])) as pdf:
+        for page in pdf.pages:
+            for im in page.images:
+                w, h = im["x1"] - im["x0"], im["bottom"] - im["top"]
+                if w >= 12 and h >= 12:
+                    expected.append((w, h))
+
+    deviations = [
+        max(abs(aw - ew) / ew, abs(ah - eh) / eh)
+        for (ew, eh), (aw, ah) in zip(expected, shapes)
+    ]
+    count_ok = len(shapes) == len(expected)
+    size_ok = bool(deviations) and max(deviations) <= 0.02
+    passed = count_ok and size_ok and len(bad) == 0 and len(tables) == 0
     return {
-        "check": "图片不被误判成表格 / 段落不断裂",
+        "check": "插图数量与尺寸（对照 PDF bbox），图片不被误判成表格",
         "marks_found": len(seq),
         "violations": len(bad),
         "tables": len(tables),
-        "value": f"{len(seq)} 段，{len(bad)} 处逆序，识别出 {len(tables)} 张表",
-        "passed": len(bad) == 0 and len(tables) == 0,
+        "images": len(shapes),
+        "expected_images": len(expected),
+        "max_size_dev": round(max(deviations), 4) if deviations else None,
+        "value": f"{len(shapes)}/{len(expected)} 张图，尺寸最大偏差 "
+                 f"{(max(deviations) * 100):.1f}%" if deviations else f"{len(shapes)}/{len(expected)} 张图",
+        "passed": passed,
     }
 
 

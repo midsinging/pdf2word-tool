@@ -79,8 +79,10 @@ CASES = [
         "id": "xlsx_scan_skewed",
         "sample": "scan_table_skewed",
         "category": "扫描件表格",
-        "check": "倾斜 2° 时拒绝重建：不硬凑一张错表，报 no_table",
-        "expect": {"raises": "no_table"},
+        # 2026-12-06（二期）口径变了：2° 歪页不再一拒了之，先转正再找表。
+        # 判据跟着改成"转正后能出 8 列的表"，别再锁旧口径（踩过一次）。
+        "check": "倾斜 2° 时先转正再重建：应出 1 张 8 列的表",
+        "expect": {"blocks": 1, "block_cols": 8, "scan_tables": 1, "header_has": "序号"},
     },
     {
         "id": "xlsx_scan_borderless",
