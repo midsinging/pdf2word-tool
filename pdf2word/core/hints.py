@@ -91,6 +91,10 @@ def _scan_table_messages(stats: dict) -> List[str]:
     能重建就报数，不能重建就报"几页、为什么" —— 绝不允许沉默。
     扫描件表格是需求 3.3 的一期边界，用户必须知道自己拿到了什么。
     """
+    if stats.get("mode") == "text":
+        # 用户主动选的"仅提取文字"，不是"表格没转出来"，别用失败口径吓人
+        return ["已按「仅提取文字」处理：未还原表格，全部内容按阅读顺序输出为文字段落。"]
+
     rebuilt = stats.get("scan_tables", 0) or 0
     failed = stats.get("scan_table_failed") or {}
     cells = stats.get("scan_table_cells", 0) or 0
@@ -100,6 +104,19 @@ def _scan_table_messages(stats: dict) -> List[str]:
     if rotated:
         messages.append(
             f"有 {rotated} 页扫描件是横排内容被竖着扫进来的，已自动转正后识别，请核对表格方向与栏位。"
+        )
+
+    # 二期：歪页先转正再找表（原来 >1.5° 直接拒绝）。告诉用户"做了什么"，
+    # 因为转正用了插值，字会比原件略糊一点。
+    deskewed = stats.get("deskewed_pages", 0) or 0
+    if deskewed:
+        angles = stats.get("deskew_angles") or []
+        detail = ""
+        if angles:
+            shown = "、".join(f"{a:+.1f}°" for a in angles[:5])
+            detail = f"（{shown}{' 等' if len(angles) > 5 else ''}）"
+        messages.append(
+            f"有 {deskewed} 页扫描件是歪的{detail}，已自动转正后识别，请核对这几页的表格与行位。"
         )
 
     if rebuilt:

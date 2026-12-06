@@ -322,12 +322,20 @@ def check_scan_table(docx_path: str, stats: dict, info: dict) -> dict:
         }
 
     if sid.endswith("skewed"):
-        ok = rebuilt == 0 and "倾斜" in hints
+        # 二期改为倾角校正：2° 歪页转正后必须重建出正确的表（8 列），
+        # 且提示语要说"已自动转正"，不许沉默。判据写"用户看到的结果"，
+        # 不是"程序现在的输出" —— 老判据（必须 0 张）已随口径变更作废。
+        ok = rebuilt >= 1 and first is not None and first.get("cols") == 8 and "转正" in hints
         return {
-            "check": "倾斜时拒绝重建并明确提示",
+            "check": "2° 歪页自动转正后重建 8 列表格，并提示已转正",
             "rebuilt": rebuilt,
             "failed": failed,
-            "value": f"重建 {rebuilt} 张；失败原因 {failed}；提示含『倾斜』={'是' if '倾斜' in hints else '否'}",
+            "first_table": first,
+            "value": (
+                f"转正 {stats.get('deskewed_pages')} 页；重建 {rebuilt} 张；"
+                f"首表 {first['rows'] if first else 0}行×{first['cols'] if first else 0}列；"
+                f"提示含『转正』={'是' if '转正' in hints else '否'}"
+            ),
             "passed": ok,
         }
 

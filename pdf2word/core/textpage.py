@@ -227,17 +227,23 @@ def color_of(line):
     return None
 
 
-def text_page_items(page, stats: dict) -> list:
+def text_page_items(page, stats: dict, mode: str = "layout") -> list:
     """
     一页文字版 PDF -> 有序内容流（段落 / 表标题 / 表格），Word 与 Excel 共用。
+
+    mode="text"（仅提取文字）：不找表，所有文字按阅读序出段落。适合排版极复杂、
+    只要文字内容的件；表格会散成文字行，但不会有"认错的表"。
 
     顺序：单栏按 y 排（正文、表、表下说明天然交错）；双栏保持"先左栏后右栏"
     的阅读序，表格按 y 插到段落之间 —— 双栏的段落 y 值是来回跳的，按 y 排会读乱。
     """
     pw = page.width
 
-    # 1) 表格：多策略选最优 + 真表格校验
-    tables, strategy, fill_rate, rejected = find_tables_robust(page)
+    # 1) 表格：多策略选最优 + 真表格校验（"仅提取文字"模式整段跳过）
+    if mode == "text":
+        tables, strategy, fill_rate, rejected = [], None, 0.0, []
+    else:
+        tables, strategy, fill_rate, rejected = find_tables_robust(page)
     if tables:
         stats["table_strategy"] = str(strategy)
         stats["table_fill_rate"] = round(fill_rate, 3)
@@ -314,10 +320,10 @@ def text_page_items(page, stats: dict) -> list:
     return sorted(para_items + table_items, key=lambda d: d["y"])
 
 
-def convert_text_page(page, doc, stats: dict) -> None:
+def convert_text_page(page, doc, stats: dict, mode: str = "layout") -> None:
     """转换一页文字版 PDF。"""
     pw = page.width
-    for item in text_page_items(page, stats):
+    for item in text_page_items(page, stats, mode):
         if item["kind"] == "para":
             write_paragraph(doc, item["para"], stats, pw)
         elif item["kind"] == "title":

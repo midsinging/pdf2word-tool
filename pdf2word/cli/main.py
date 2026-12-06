@@ -221,6 +221,7 @@ def run_one(
     password: Optional[str],
     out_dir: Optional[str],
     max_pages: Optional[int],
+    mode: str = "layout",
 ) -> TaskResult:
     """转换一个已通过预检的文件。异常一律转成 TaskResult，不外抛。"""
     reserved = None
@@ -232,6 +233,7 @@ def run_one(
             password=password,
             max_pages=max_pages,
             skip_probe=True,  # 预检阶段已做过
+            mode=mode,
         )
         return TaskResult(
             source=source,
@@ -334,6 +336,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("-j", "--jobs", type=int, default=1, metavar="N", help="并发转换文件数，默认 1")
     p.add_argument("--max-pages", type=int, default=None, metavar="N", help="只转换前 N 页（调试用）")
+    p.add_argument(
+        "--mode",
+        choices=("layout", "text"),
+        default="layout",
+        help="转换模式：layout=高保真（还原表格与版面，默认）；text=仅提取文字（不找表，按阅读序出段落）",
+    )
     p.add_argument("--report", metavar="文件.json", help="把详细结果导出为 JSON")
     p.add_argument("-q", "--quiet", action="store_true", help="只输出错误与最终汇总")
     p.add_argument("--version", action="version", version=f"pdf2word {__version__}")
@@ -405,13 +413,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         printer.info(f"\n开始转换 {len(ready)} 个文件…")
         if args.jobs == 1:
             for source, password in ready:
-                result = run_one(source, password, args.output, args.max_pages)
+                result = run_one(source, password, args.output, args.max_pages, args.mode)
                 report.add(result)
                 print_result(printer, result)
         else:
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 futures = {
-                    pool.submit(run_one, source, password, args.output, args.max_pages): source
+                    pool.submit(run_one, source, password, args.output, args.max_pages, args.mode): source
                     for source, password in ready
                 }
                 for fut in as_completed(futures):

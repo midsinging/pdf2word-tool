@@ -14,10 +14,11 @@ from typing import Optional
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from .docx_writer import write_paragraph, write_table
 from .layout import merge_lines
-from .scan_table import count_lines, rebuild_table
+from .scan_table import count_lines, estimate_skew, find_grids, rebuild_table
 from .textpage import guess_align
 
 # 渲染倍率：2.0 在实测中兼顾识别率与速度（扫描件约 1.5 秒/页）
@@ -48,6 +49,12 @@ SIDEWAYS_AR = 1.2       # 低于它才怀疑"躺倒"
 UPRIGHT_AR = 2.0        # 转正后必须达到这个宽高比，才算转正成功
 SIDEWAYS_MIN_BLOCKS = 4  # 块太少时宽高比没有统计意义，退回行数判据
 FLIP_RATIO_LIMIT = 0.5   # 行方向分类器判为 180° 的比例超过它，说明整页是倒的
+
+# 倾角校正（二期）：超过 1.5° 的歪页原本直接拒绝出表（实测 2° 会把两列并成一列）。
+# 现在改成先把整页转正再找表：转的只是图像与文本块坐标，不重跑 OCR
+# （OCR 对 2° 以内的歪斜本来就认得出来，歪的是形态学找线）。
+DESKEW_MIN_DEG = 1.0   # 小于这个角度不值得转：转正用插值，换来的是糊字，而 1° 以内找表本来就不受影响
+DESKEW_MAX_DEG = 8.0   # 再大就不是"歪"而是"转错方向"，交给 _orient 处理
 
 _ocr = None
 # RapidOCR 单例在多线程下并发调用缺乏官方线程安全保证，
@@ -553,6 +560,47 @@ def _orient(pil):
     return rotated, items_r, -90
 
 
+def deskew_page(pil, items, correction_deg: float):
+    """
+    按 correction_deg（cv2 逆时针为正）把整页转正，文本块坐标同步变换。
+
+    为什么整页转、不是只转表格：表格上下的正文也要在同一坐标系里聚行，
+    只转表会把 bbox 与正文错开，段落被切错。旋转矩阵同时作用于图像与框，
+    两边天然一致，不会累积误差。
+
+    转的是图像和框，不重跑 OCR：OCR 对 2° 以内的歪斜本来就认得出字，
+    歪坏的是"形态学找横竖线"这一步。转正后字会略糊一点，但格子对得上更重要。
+    """
+    arr = np.asarray(pil.convert("RGB"))
+    h, w = arr.shape[:2]
+    matrix = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), correction_deg, 1.0)
+    cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+    new_w = int(round(h * sin + w * cos))
+    new_h = int(round(h * cos + w * sin))
+    matrix[0, 2] += new_w / 2.0 - w / 2.0
+    matrix[1, 2] += new_h / 2.0 - h / 2.0
+
+    out = cv2.warpAffine(
+        arr, matrix, (new_w, new_h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255),
+    )
+
+    moved = []
+    for it in items:
+        pts = np.array(
+            [[it["x0"], it["top"]], [it["x1"], it["top"]],
+             [it["x1"], it["bottom"]], [it["x0"], it["bottom"]]],
+            dtype=float,
+        )
+        xy = np.hstack([pts, np.ones((4, 1))]) @ matrix.T
+        d = dict(it)
+        d["x0"], d["x1"] = float(xy[:, 0].min()), float(xy[:, 0].max())
+        d["top"], d["bottom"] = float(xy[:, 1].min()), float(xy[:, 1].max())
+        moved.append(d)
+    return Image.fromarray(out), moved, correction_deg
+
+
 def read_scanned_page(pdf_doc, page_idx: int, stats: Optional[dict] = None):
     """
     渲染 + 转正 + OCR，返回 (图像, 文本块, 旋转角度)。
@@ -565,6 +613,16 @@ def read_scanned_page(pdf_doc, page_idx: int, stats: Optional[dict] = None):
     pil, items, angle = _orient(pil)
     if angle and stats is not None:
         stats["rotated_pages"] = stats.get("rotated_pages", 0) + 1
+
+    # 二期：歪页不再一拒了之。0.5°~8° 先转正，再交给找表逻辑。
+    # 小于 0.5° 不转（插值糊字，得不偿失）；大于 8° 多半是方向错，已由 _orient 兜住。
+    if items:
+        skew = estimate_skew(np.asarray(pil.convert("L")))
+        if DESKEW_MIN_DEG <= abs(skew) <= DESKEW_MAX_DEG:
+            pil, items, _correction = deskew_page(pil, items, skew)
+            if stats is not None:
+                stats["deskewed_pages"] = stats.get("deskewed_pages", 0) + 1
+                stats["deskew_angles"] = list(stats.get("deskew_angles") or []) + [round(skew, 1)]
     return pil, items, angle
 
 
@@ -599,45 +657,68 @@ def _cell_ocr(crop_pil) -> str:
     return "".join(p[2] for p in parts)
 
 
-def scan_page_items(pil, items, stats: dict) -> list:
+MAX_SCAN_TABLES = 3  # 一页最多重建几张表（二期）：公文一页极少超过 3 张，多了必是误检
+
+
+def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
     """
     一页扫描件 -> 有序内容流（段落 / 表格），Word 与 Excel 共用。
 
-    顺序：表格上方的段落 -> 表 -> 表格下方的段落。弱框（小字）只进表格，
-    不进正文 —— 正文宁缺毋滥。
+    顺序：表格上方的段落 -> 表 -> 表后段落 -> 下一张表 …（二期支持一页多表）。
+    弱框（小字）只进表格，不进正文 —— 正文宁缺毋滥。
+
+    做法：每找到一张表就把该区域涂白再找下一张，最多 MAX_SCAN_TABLES 张。
+    涂白用的是副本，当前这张表 OCR 补格仍然裁原图，不会被自己涂掉。
     """
     img_w, _ = pil.size
     strong = [d for d in items if not d.get("weak")]
 
-    # 先试表格重建（一期只支持带框表格）。失败不报错，退回文字行输出，
+    def _wrap(ps):
+        return [{"kind": "para", "para": p, "y": p["top"]} for p in ps]
+
+    # 先试表格重建。失败不报错，退回文字行输出，
     # 但把原因记下来，汇总时告诉用户"这页有表但没重建"。
-    table = rebuild_table(pil, items, cell_ocr=_cell_ocr)
-    if table.ok:
+    # 网格先一次算齐（一页可能不止一张表），再逐张填格。
+    # mode="text"（仅提取文字）：不找表，整页 OCR 行按顺序出段落。
+    hits = []
+    if mode != "text":
+        hits, _reason, _counts = find_grids(pil, max_tables=MAX_SCAN_TABLES)
+    tables = []
+    for hit, _r, _c in hits:
+        table = rebuild_table(pil, items, cell_ocr=_cell_ocr, grid=hit)
+        if not table.ok:
+            key = table.reason.split("(")[0]
+            stats["scan_table_failed"][key] = stats["scan_table_failed"].get(key, 0) + 1
+            continue
+        tables.append(table)
         stats["scan_tables"] += 1
         stats["scan_table_cells"] += table.grid.rows * table.grid.cols
+
+    if not hits and mode != "text":
+        # 这页根本没找到线：沿用"疑似表格"判断，决定要不要告诉用户"有表没转成"
+        probe = rebuild_table(pil, items, cell_ocr=_cell_ocr)
+        if probe.likely:
+            key = probe.reason.split("(")[0]
+            stats["scan_table_failed"][key] = stats["scan_table_failed"].get(key, 0) + 1
+
+    if not tables:
+        return _wrap(_paras_from_items(strong, stats, img_w))
+
+    # 表之间、表前后的文字各成一段落组：不能跨表聚行，否则表上表下会被合成一段
+    out = []
+    cursor = 0.0
+    for table in tables:
         top, bottom = table.grid.bbox[1], table.grid.bbox[3]
-
-        def _wrap(ps):
-            return [{"kind": "para", "para": p, "y": p["top"]} for p in ps]
-
-        out = []
-        out.extend(_wrap(_paras_from_items([d for d in strong if d["bottom"] < top - 2], stats, img_w)))
-        out.append(
-            {"kind": "table", "rows": table.rows, "merges": table.merges, "y": top}
-        )
-        out.extend(_wrap(_paras_from_items([d for d in strong if d["top"] > bottom + 2], stats, img_w)))
-        return out
-
-    if table.likely:
-        key = table.reason.split("(")[0]
-        stats["scan_table_failed"][key] = stats["scan_table_failed"].get(key, 0) + 1
-    return [
-        {"kind": "para", "para": p, "y": p["top"]}
-        for p in _paras_from_items(strong, stats, img_w)
-    ]
+        band = [d for d in strong if d["top"] >= cursor and d["bottom"] < top - 2]
+        out.extend(_wrap(_paras_from_items(band, stats, img_w)))
+        out.append({"kind": "table", "rows": table.rows, "merges": table.merges, "y": top})
+        cursor = bottom + 2
+    tail = [d for d in strong if d["top"] >= cursor]
+    out.extend(_wrap(_paras_from_items(tail, stats, img_w)))
+    return out
 
 
-def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict, sections=None) -> bool:
+def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict, sections=None, mode: str = "layout") -> bool:
     """
     OCR 并转换一页扫描件。返回转正后这页是否横版（宽 > 高）。
 
@@ -654,7 +735,7 @@ def convert_scanned_page(pdf_doc, page_idx: int, doc, stats: dict, sections=None
         return landscape
 
     img_w, _ = pil.size
-    for item in scan_page_items(pil, items, stats):
+    for item in scan_page_items(pil, items, stats, mode):
         if item["kind"] == "para":
             write_paragraph(doc, item["para"], stats, img_w)
             stats["ocr_lines"] += item["para"].get("line_count", 1)

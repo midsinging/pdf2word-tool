@@ -107,6 +107,9 @@ def new_stats() -> dict:
         "scan_table_cells": 0,
         "scan_table_failed": {},
         "rotated_pages": 0,
+        # 二期：倾角矫正（歪页转正后再找表）
+        "deskewed_pages": 0,
+        "deskew_angles": [],
         # 下面这些是共享解析层（text_page_items / scan_page_items）会写的键，
         # 漐一个就是 KeyError —— 新统计键必须同步 new_stats / 消费端两处
         "table_fixes": [],

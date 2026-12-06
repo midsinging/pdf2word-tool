@@ -61,6 +61,9 @@ def new_stats() -> dict:
         "scan_table_cells": 0,
         "scan_table_failed": {},
         "rotated_pages": 0,
+        # 二期：倾角矫正（歪页转正后再找表）
+        "deskewed_pages": 0,
+        "deskew_angles": [],
         "landscape_pages": 0,
     }
 
@@ -109,6 +112,7 @@ def convert(
     on_progress: Optional[ProgressCallback] = None,
     should_cancel: Optional[CancelCheck] = None,
     skip_probe: bool = False,
+    mode: str = "layout",
 ) -> dict:
     """
     转换单个 PDF。
@@ -122,6 +126,7 @@ def convert(
         probe(pdf_path, password=password, max_bytes=MAX_FILE_BYTES, max_pages=MAX_PAGES)
 
     stats = new_stats()
+    stats["mode"] = mode   # 提示语与报告要能看出"这是纯文字产物"
     doc = new_document()
     # 横版页（转正后含横版表格的扫描件）进横节，竖版页进竖节，见 PageSections
     sections = PageSections(doc)
@@ -147,12 +152,14 @@ def convert(
                 if is_scanned_page(page):
                     stats["scanned_pages"] += 1
                     # 扫描件要转正后才知道横竖，节切换在 convert_scanned_page 内做
-                    landscape = convert_scanned_page(pdfium_doc, i, doc, stats, sections)
+                    landscape = convert_scanned_page(
+                        pdfium_doc, i, doc, stats, sections, mode
+                    )
                 else:
                     stats["text_pages"] += 1
                     landscape = _media_landscape(page)
                     sections.begin(landscape)
-                    convert_text_page(page, doc, stats)
+                    convert_text_page(page, doc, stats, mode)
                 if landscape:
                     stats["landscape_pages"] += 1
     except Pdf2WordError:

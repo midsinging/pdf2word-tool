@@ -245,3 +245,135 @@ class ThinEmptyRowTest(unittest.TestCase):
         items = [self._item(y) for y in (110, 165, 212, 240, 290, 345)]
         out = drop_thin_empty_rows(self._grid(), items)
         self.assertEqual(len(out.ys), 7, msg="格里有字就是真行，不能删")
+
+
+class DeskewTest(unittest.TestCase):
+    """
+    2026-12-06 二期：歪页不再是"一拒了之"。
+
+    原先 >1.5° 直接拒绝（实测 2° 会把两列并成一列）。现在先测倾角、把整页转正，
+    再找表 —— 转正后同一张表必须回到 8 列。
+    """
+
+    @staticmethod
+    def _skewed_image(deg: float):
+        from pdf2word.core.scan_table import _to_gray
+        import cv2
+
+        img = _grid_image(cols=8, rows=6)
+        arr = np.asarray(img.convert("L"))
+        h, w = arr.shape[:2]
+        m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), deg, 1.0)
+        out = cv2.warpAffine(arr, m, (w, h), flags=cv2.INTER_CUBIC,
+                             borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+        return Image.fromarray(out), _to_gray(Image.fromarray(out))
+
+    def test_skew_detected_and_repaired(self):
+        from pdf2word.core.scan_table import estimate_skew
+        from pdf2word.core.scanpage import deskew_page
+
+        pil, gray = self._skewed_image(2.0)
+        skew = estimate_skew(gray)
+        self.assertGreater(abs(skew), 1.5, msg="2° 应当测出来")
+
+        fixed, _items, applied = deskew_page(pil, [], skew)
+        gray2 = np.asarray(fixed.convert("L"))
+        self.assertLess(abs(estimate_skew(gray2)), 0.6, msg=f"转正后残余倾角应接近 0（apply={applied}）")
+
+    def test_deskew_moves_item_boxes(self):
+        from pdf2word.core.scanpage import deskew_page
+
+        pil, _gray = self._skewed_image(2.0)
+        items = [{"text": "甲", "x0": 200.0, "x1": 260.0, "top": 300.0, "bottom": 330.0}]
+        fixed, moved, _ = deskew_page(pil, items, 2.0)
+        self.assertEqual(len(moved), 1)
+        self.assertGreater(fixed.size[0], 0)
+        # 坐标必须落在新画布内，且宽度基本保持（不是被裁掉）
+        self.assertGreater(moved[0]["x1"] - moved[0]["x0"], 40)
+        self.assertLessEqual(moved[0]["x1"], fixed.size[0])
+        self.assertLessEqual(moved[0]["bottom"], fixed.size[1])
+
+
+class MultiTablePageTest(unittest.TestCase):
+    """2026-12-06 二期：一页多表（原先只重建第一张，其余当文字）。"""
+
+    @staticmethod
+    def _two_tables():
+        """白底画上下两张带框表，每格塞一个文本块。"""
+        img = np.full((1700, 1200, 3), 255, dtype=np.uint8)
+        items = []
+
+        def draw(x0, y0, cols, rows, cw, rh):
+            for c in range(cols + 1):
+                cv2.line(img, (x0 + c * cw, y0), (x0 + c * cw, y0 + rows * rh), (0, 0, 0), 3)
+            for r in range(rows + 1):
+                cv2.line(img, (x0, y0 + r * rh), (x0 + cols * cw, y0 + r * rh), (0, 0, 0), 3)
+            for r in range(rows):
+                for c in range(cols):
+                    items.append({
+                        "text": f"{r}{c}",
+                        "score": 0.95,
+                        "x0": x0 + c * cw + 12.0,
+                        "x1": x0 + (c + 1) * cw - 12.0,
+                        "top": y0 + r * rh + 12.0,
+                        "bottom": y0 + (r + 1) * rh - 12.0,
+                    })
+
+        draw(100, 120, 8, 6, 130, 55)    # 上表：8 列 6 行
+        draw(150, 900, 4, 5, 220, 55)    # 下表：4 列 5 行（列位置与上表错开）
+        return Image.fromarray(img), items
+
+    def test_two_tables_rebuilt_on_one_page(self):
+        from pdf2word.core.pipeline import new_stats
+        from pdf2word.core.scanpage import scan_page_items
+
+        pil, items = self._two_tables()
+        stats = new_stats()
+        out = scan_page_items(pil, items, stats)
+        tables = [x for x in out if x["kind"] == "table"]
+        self.assertEqual(len(tables), 2, msg="一页两张表都要重建")
+        self.assertEqual((len(tables[0]["rows"]), len(tables[0]["rows"][0])), (6, 8))
+        self.assertEqual((len(tables[1]["rows"]), len(tables[1]["rows"][0])), (5, 4))
+        self.assertEqual(stats["scan_tables"], 2)
+
+
+class TextOnlyModeTest(unittest.TestCase):
+    """2026-12-06 二期：转换模式选项（仅提取文字）—— 不找表，也不报"表格失败"。"""
+
+    def test_scan_text_mode_skips_table_rebuild(self):
+        from pdf2word.core.pipeline import new_stats
+        from pdf2word.core.scanpage import scan_page_items
+
+        pil, items = MultiTablePageTest._two_tables()
+        stats = new_stats()
+        out = scan_page_items(pil, items, stats, mode="text")
+        self.assertEqual([x for x in out if x["kind"] == "table"], [], msg="文字模式不许出表")
+        self.assertEqual(stats["scan_tables"], 0)
+        self.assertGreater(len([x for x in out if x["kind"] == "para"]), 0)
+
+    def test_text_page_mode_never_searches_tables(self):
+        from pdf2word.core import textpage
+        from pdf2word.core.pipeline import new_stats
+
+        class _FakePage:
+            width, height = 595.0, 842.0
+
+            def extract_words(self, **_kw):
+                return [
+                    {"text": "甲乙", "x0": 70.0, "x1": 120.0, "top": 100.0, "bottom": 112.0,
+                     "fontname": "SimSun", "size": 10.5, "non_stroking_color": None},
+                    {"text": "丙丁", "x0": 70.0, "x1": 120.0, "top": 130.0, "bottom": 142.0,
+                     "fontname": "SimSun", "size": 10.5, "non_stroking_color": None},
+                ]
+
+        def _boom(*_a, **_kw):
+            raise AssertionError("文字模式不该去找表")
+
+        original = textpage.find_tables_robust
+        textpage.find_tables_robust = _boom
+        try:
+            stats = new_stats()
+            items = textpage.text_page_items(_FakePage(), stats, mode="text")
+        finally:
+            textpage.find_tables_robust = original
+        self.assertEqual([x for x in items if x["kind"] == "table"], [])

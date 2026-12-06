@@ -517,11 +517,12 @@ def make_scan_tables(cross_src: str) -> list:
             "category": "扫描件表格",
             "origin": "generated",
             "pages": 1,
-            "note": "同上但整体旋转 2 度，模拟真实扫描歪斜",
+            "note": "同上但整体旋转 2 度，模拟真实扫描歪斜（二期：自动转正后重建）",
             "expect": {
-                "auto_check": "一期不做倾斜矫正：应**不重建**表格，且提示语里明确说「页面倾斜」，不得假装成功",
-                "hard_fail": "重建出错误的表，或静默当文字处理而不提示",
+                "auto_check": "二期做倾角矫正：2° 歪页转正后应重建出 **8 列**的表，提示语说明已自动转正",
+                "hard_fail": "重建出列数不对的表，或转正后仍然不重建、也不提示",
             },
+            "ground_truth": {"columns": 8},
         },
         {
             "id": "scan_table_borderless",

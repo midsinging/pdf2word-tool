@@ -142,6 +142,12 @@ class MainWindow(QMainWindow):
         out_row.addWidget(self.chk_same_dir)
         out_row.addWidget(self.edit_out, stretch=1)
         out_row.addWidget(self.btn_browse)
+        # 转换模式（二期）：默认高保真还原；勾上就只出文字，不找表
+        self.chk_text_only = QCheckBox("仅提取文字（不还原表格）")
+        self.chk_text_only.setToolTip(
+            "适合排版极复杂、只要文字内容的文件。勾上后表格会散成文字行，但不会出现认错的表。"
+        )
+        out_row.addWidget(self.chk_text_only)
         root.addLayout(out_row)
 
         # 5) 总进度
@@ -331,6 +337,7 @@ class MainWindow(QMainWindow):
             paths=paths,
             out_dir=self._out_dir(),
             passwords=self._known_passwords,
+            convert_kwargs={"mode": "text" if self.chk_text_only.isChecked() else "layout"},
         )
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)

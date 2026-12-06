@@ -65,6 +65,9 @@ H_KERNEL_DIV = 30
 V_KERNEL_DIV = 30
 # 线投影峰值阈值：取最强线的比例（见 _project_positions 注释）
 LINE_PEAK_RATIO = 0.22
+# 一页最多认几张表（二期）：一页多表是真实存在的（附表 + 续表、正文表 + 落款表），
+# 但再多必是误检 —— 红头文件的边框、花框常被拆成"多张"。
+MAX_TABLES_PER_PAGE = 3
 
 
 @dataclass
@@ -261,57 +264,137 @@ def widths_look_merged(widths) -> bool:
     return widest / median_w > MAX_WIDTH_SPREAD and widest / max(second, 1.0) > 1.8
 
 
-def detect_grid(pil, gray: Optional[np.ndarray] = None):
-    """从图像里找网格。返回 (网格或 None, 失败原因, (横线数, 竖线数))。"""
+def _squeeze(positions: Sequence[int], min_size: int) -> List[int]:
+    """顺序合并挨得太近的坐标，保证每格不小于 min_size。"""
+    out = [positions[0]]
+    for p in positions[1:]:
+        if p - out[-1] >= min_size:
+            out.append(p)
+    return out
+
+
+def band_by_gap(ys: Sequence[int], min_gap: float, vert: Optional[np.ndarray] = None) -> List[List[int]]:
+    """
+    把横线坐标按"纵向大间隔"切成几段 —— 段与段之间是另一张表，不是行间空白。
+
+    为什么需要：横竖投影都是**整页**求和，上下两张表会被算成同一条网格。
+    实测（2026-12-06）：一张 8 列 6 行、一张 4 列 5 行、上下相隔 450px，
+    检出的结果是一张 12 行 × 13 列的表 —— 两表被并成一张，列全错。
+
+    只看间隔还不够：高表头块的行距可以是普通行的好几倍（实测散乱污 20 列表，
+    表头那一段隔了 478px）。真正的分界要看**这段空白里有没有竖线穿过**：
+    同一张表的竖线会从上到下贯穿，两张表之间是干净的空白。
+    """
+    ys = list(ys)
+    if len(ys) < 4:
+        return [ys]
+    diffs = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+    pitch = float(np.median(diffs))
+    limit = max(min_gap, pitch * 3.0)
+
+    def bridged(y0: int, y1: int) -> bool:
+        """这段空白里有没有竖线贯穿（有 = 还是同一张表）。"""
+        if vert is None or y1 <= y0:
+            return False
+        seg = vert[max(y0, 0):min(y1, vert.shape[0]), :]
+        if seg.size == 0:
+            return False
+        return float((seg > 0).mean(axis=0).max()) > 0.5
+
+    bands, cur = [], [ys[0]]
+    for i, d in enumerate(diffs):
+        if d > limit and not bridged(int(ys[i]), int(ys[i + 1])):
+            bands.append(cur)
+            cur = [ys[i + 1]]
+        else:
+            cur.append(ys[i + 1])
+    bands.append(cur)
+    # 太薄的一段并回邻段：表中间本来就可能有大行距，按间隔硬切会把一张表劈成两半，
+    # 两边都凑不够行数，整页反而丢了表。
+    # 实测：散乱污 8 行 × 20 列那张表就这么丢的（表 2 → 表 1）。
+    merged: List[List[int]] = []
+    for band in bands:
+        if len(band) < 3 and merged:
+            merged[-1] = merged[-1] + band
+        else:
+            merged.append(list(band))
+    return [b for b in merged if len(b) >= 2]
+
+
+def find_grids(pil, gray: Optional[np.ndarray] = None, max_tables: int = MAX_TABLES_PER_PAGE):
+    """
+    找这一页上的所有网格（二期：一页多表）。返回 (命中列表, 原因, 线数)。
+
+    命中列表元素是 (Grid, 原因, (横线数, 竖线数))；一张都没找到时列表为空，
+    原因沿用老口径（no_grid / grid_too_small / skewed…），提示语还能照旧报。
+    """
     gray = _to_gray(pil) if gray is None else gray
     h, w = gray.shape[:2]
     if w < 300 or h < 200:
-        return None, "image_too_small", (0, 0)
+        return [], "image_too_small", (0, 0)
 
     bw = _binarize(gray)
     horiz, vert = _line_masks(bw)
     min_len_h = max(30, w // 20)
     min_len_v = max(30, h // 20)
     proj_h = horiz.sum(axis=1) / 255.0
-    ys = _project_positions(horiz, 1, min_len=min_len_h)
-    xs = _project_positions(vert, 0, min_len=min_len_v)
-    line_counts = (len(ys), len(xs))
+    ys_all = _project_positions(horiz, 1, min_len=min_len_h)
+    xs_all = _project_positions(vert, 0, min_len=min_len_v)
+    line_counts = (len(ys_all), len(xs_all))
 
-    if len(ys) < 3 or len(xs) < 3:
+    if len(ys_all) < 3 or len(xs_all) < 3:
         skew = estimate_skew(gray)
         if abs(skew) > SKEW_LIMIT_DEG:
-            return None, f"skewed({skew:.1f}deg)", line_counts
-        return None, "no_grid", line_counts
+            return [], f"skewed({skew:.1f}deg)", line_counts
+        return [], "no_grid", line_counts
 
-    if len(xs) - 1 > MAX_COLS or len(ys) - 1 > MAX_ROWS:
-        return None, "grid_too_dense", line_counts
+    hits: List[Tuple[Grid, str, Tuple[int, int]]] = []
+    first_reason = ""
+    for band in band_by_gap(ys_all, MIN_CELL_H * 6, vert):
+        band_ys = _squeeze(band, MIN_CELL_H)
+        if len(band_ys) < 3:
+            first_reason = first_reason or "grid_too_small"
+            continue
 
-    # 去掉过窄/过矮的格：顺序合并相邻坐标，保底格宽高
-    def _squeeze(positions: Sequence[int], min_size: int) -> List[int]:
-        out = [positions[0]]
-        for p in positions[1:]:
-            if p - out[-1] >= min_size:
-                out.append(p)
-        return out
+        y0, y1 = int(band_ys[0]), int(band_ys[-1])
+        # 列只在这一带的高度范围内求：另一张表的竖线不该算进这张表
+        sub = vert[max(y0 - 2, 0):min(y1 + 3, h), :]
+        xs = _project_positions(sub, 0, min_len=max(30, (y1 - y0) // 20))
+        if len(xs) < 3:
+            first_reason = first_reason or "grid_too_small"
+            continue
+        xs = _squeeze(xs, MIN_CELL_W)
+        if len(xs) - 1 > MAX_COLS or len(band_ys) - 1 > MAX_ROWS:
+            first_reason = first_reason or "grid_too_dense"
+            continue
 
-    xs = _squeeze(xs, MIN_CELL_W)
-    ys = _squeeze(ys, MIN_CELL_H)
-    # 细线漏检会并行（实测 26 行只剩 20 行），按行距补回来；列方向不动，
-    # 补竖线会造出空列再触发"放大补识别"，风险比漏行大。
-    # 只在真的有（弱）墨迹的位置补：表头合并行本来就高，光看间距会误判成漏线。
-    ys = repair_missing_lines(ys, MIN_CELL_H, proj_h, float(min_len_h))
-    if len(xs) < 3 or len(ys) < 3:
-        return None, "grid_too_small", line_counts
+        band_ys = repair_missing_lines(band_ys, MIN_CELL_H, proj_h, float(min_len_h))
+        bbox = (float(xs[0]), float(band_ys[0]), float(xs[-1]), float(band_ys[-1]))
+        if (bbox[2] - bbox[0]) < w * MIN_TABLE_W_RATIO:
+            first_reason = first_reason or "table_too_narrow"
+            continue
+        if (bbox[3] - bbox[1]) < h * MIN_TABLE_H_RATIO:
+            first_reason = first_reason or "table_too_short"
+            continue
 
-    bbox = (float(xs[0]), float(ys[0]), float(xs[-1]), float(ys[-1]))
-    grid = Grid(xs=xs, ys=ys, bbox=bbox)
+        hits.append((Grid(xs=xs, ys=band_ys, bbox=bbox), "", line_counts))
+        if len(hits) >= max_tables:
+            break
 
-    if (bbox[2] - bbox[0]) < w * MIN_TABLE_W_RATIO:
-        return None, "table_too_narrow", line_counts
-    if (bbox[3] - bbox[1]) < h * MIN_TABLE_H_RATIO:
-        return None, "table_too_short", line_counts
+    if not hits:
+        return [], (first_reason or "grid_too_small"), line_counts
+    return hits, "", line_counts
 
-    return grid, "", line_counts
+
+def detect_grid(pil, gray: Optional[np.ndarray] = None):
+    """从图像里找网格。返回 (网格或 None, 失败原因, (横线数, 竖线数))。
+
+    老接口，只要一张表。一页多表请用 find_grids（这里返回最靠上的那张）。
+    """
+    hits, reason, line_counts = find_grids(pil, gray, max_tables=1)
+    if not hits:
+        return None, reason, line_counts
+    return hits[0][0], reason, line_counts
 
 
 def find_merged_rects(horiz: np.ndarray, vert: np.ndarray, grid: "Grid") -> List[Tuple[int, int, int, int]]:
@@ -542,7 +625,7 @@ def drop_thin_empty_rows(grid: "Grid", items: Sequence[dict]) -> "Grid":
     return Grid(xs=grid.xs, ys=keep, bbox=(grid.bbox[0], float(keep[0]), grid.bbox[2], float(keep[-1])))
 
 
-def rebuild_table(pil, items: Sequence[dict], cell_ocr=None) -> TableResult:
+def rebuild_table(pil, items: Sequence[dict], cell_ocr=None, grid: Optional["Grid"] = None) -> TableResult:
     """
     扫描页表格重建入口。
 
@@ -555,7 +638,11 @@ def rebuild_table(pil, items: Sequence[dict], cell_ocr=None) -> TableResult:
     try:
         gray = _to_gray(pil)
         skew = estimate_skew(gray)
-        grid, reason, (h_lines, v_lines) = detect_grid(pil, gray)
+        if grid is not None:
+            # 一页多表：网格由 find_grids 先算好传进来，这里只负责填格
+            reason, h_lines, v_lines = "", 0, 0
+        else:
+            grid, reason, (h_lines, v_lines) = detect_grid(pil, gray)
         if grid is None:
             # "这页像不像有表"：实测非表格扫描页的竖线 ≤2 条（D 7 横 2 竖、F 4 横 0 竖），
             # 真表格扫描页是 30 横 9 竖。只有横竖都有 3 条以上才值得报"疑似表格"。
