@@ -16,8 +16,8 @@ Windows 桌面小工具，**全程本地离线**：把 PDF 转成可编辑的 Wo
 
 ## 下载
 
-到 [Releases](../../releases) 下载 `PDF2Word-免安装版-vX.Y.Z-win64.zip`，解压后双击
-`PDF2Word.exe` 即可。免安装、不写注册表。
+到 [Releases](../../releases) 下载最新版本的免安装包（Assets 列表里的 `PDF2Word-*-win64.zip`），
+解压后双击 `PDF2Word.exe` 即可。免安装、不写注册表。
 
 首次启动约 3~5 秒，是在载入 OCR 模型。若被杀毒软件拦截，通常是 PyInstaller 的启发式误报
 （程序全程离线、不上传任何文件）。
