@@ -20,7 +20,7 @@ from .docx_writer import write_image, write_paragraph, write_table
 from .layout import merge_lines
 from .scan_images import _inside_ratio, find_scan_pictures
 from .scan_table import count_lines, estimate_skew, find_grids, rebuild_table
-from . import typography
+from . import formpage, typography
 
 # 渲染倍率：2.0 在实测中兼顾识别率与速度（扫描件约 1.5 秒/页）
 RENDER_SCALE = 2.0
@@ -219,6 +219,12 @@ def _paras_from_items(items, stats: dict, img_w: int, gray=None):
         l["font"] = typography.face_for(l["bold"])
         if l["bold"]:
             stats["heavy_lines"] = stats.get("heavy_lines", 0) + 1
+
+    # 表单页：答案行（下划线上那半句）并回标签行，否则一条条款被拆成"标签/答案"两段
+    if formpage.is_form_page(line_objs):
+        line_objs, joined = formpage.join_form_answers(line_objs, img_w)
+        if joined:
+            stats["form_lines_joined"] = stats.get("form_lines_joined", 0) + joined
 
     paras, debug = merge_lines(line_objs, img_w, is_ocr=True)
     for d in debug:
@@ -799,7 +805,6 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
     img_w, _ = pil.size
     # 灰度图只算一次：字号/加粗判据要按行裁原始像素量墨密度
     gray = np.asarray(pil.convert("L"))
-    strong = [d for d in items if not d.get("weak")]
 
     def _wrap(ps):
         return [{"kind": "para", "para": p, "y": p["top"]} for p in ps]
@@ -811,6 +816,13 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
     hits = []
     if mode != "text":
         hits, _reason, _counts = find_grids(pil, max_tables=MAX_SCAN_TABLES)
+
+    # 补识别漏检行（表单页/淡字页）：检测器整块漏掉的行在这里逐行补回来。
+    # 必须在找表之后做 —— 表格区里的"横带"是格子线，不能当漏检文字。
+    items = formpage.rescan_missing_lines(
+        pil, items, stats, exclude_boxes=[h.bbox for h, _r, _c in hits]
+    )
+    strong = [d for d in items if not d.get("weak")]
     tables = []
     for hit, _r, _c in hits:
         table = rebuild_table(pil, items, cell_ocr=_cell_ocr, grid=hit)

@@ -78,6 +78,8 @@ def new_stats() -> dict:
         "heavy_lines": 0,
         "dedup_paragraphs": 0,
         "upscaled_pages": 0,
+        "rescanned_lines": 0,
+        "form_lines_joined": 0,
     }
 
 

@@ -219,6 +219,13 @@ def _typography_messages(stats: dict) -> List[str]:
         messages.append(
             f"有 {upscaled} 页判定为小字页，已按 3 倍分辨率重新识别（耗时略增，字更全）。"
         )
+    rescanned = stats.get("rescanned_lines", 0) or 0
+    if rescanned:
+        messages.append(
+            f"有 {rescanned} 行原文没被识别出来（整页检测漏框，常见于淡字/密集页），"
+            "已逐行补识别补回。补识别是绕开检测器直接读整行，偶尔会多出或看错一两个字，"
+            "请对这类页扫一眼。"
+        )
     return messages
 
 
