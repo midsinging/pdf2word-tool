@@ -177,3 +177,71 @@ class RotationDetectionTest(unittest.TestCase):
     def test_blank_page_has_no_lines(self):
         blank = Image.fromarray(np.full((H, W), 255, dtype=np.uint8))
         self.assertEqual(count_lines(blank), (0, 0))
+
+
+class LineRepairTest(unittest.TestCase):
+    """
+    2026-12-06：细线漏检导致并行。
+
+    实测 22 页名单表（26 道横线）：投影阈值按"最强线的一半"卡，只检出 21 道，
+    每两行并成一行（25 行 -> 20 行）。改成 0.3 倍 + 按行距补线后为 25 行。
+    """
+
+    def test_missing_line_is_inserted_by_pitch(self):
+        from pdf2word.core.scan_table import repair_missing_lines
+
+        lines = [100, 160, 220, 340, 400]  # 220→340 之间缺一道（行距 60）
+        out = repair_missing_lines(lines, 8)
+        self.assertEqual(out, [100, 160, 220, 280, 340, 400])
+
+    def test_even_spacing_untouched(self):
+        from pdf2word.core.scan_table import repair_missing_lines
+
+        lines = [100, 160, 220, 280]
+        self.assertEqual(repair_missing_lines(lines, 8), lines)
+
+    def test_short_input_untouched(self):
+        from pdf2word.core.scan_table import repair_missing_lines
+
+        self.assertEqual(repair_missing_lines([100, 160], 8), [100, 160])
+
+    def test_width_spread_tolerates_narrow_index_column(self):
+        from pdf2word.core.scan_table import widths_look_merged
+
+        # 名单表实测列宽：序号 52 / 名称 349 / 地址 255 / 负责人 96 / 电话 143
+        self.assertFalse(widths_look_merged([52, 349, 255, 96, 143]))
+
+    def test_width_spread_detects_merged_column(self):
+        from pdf2word.core.scan_table import widths_look_merged
+
+        # 两列被并成一列：最宽 400 明显压过第二宽 120，且是中位数的 3 倍以上
+        self.assertTrue(widths_look_merged([110, 120, 115, 400, 118]))
+
+
+class ThinEmptyRowTest(unittest.TestCase):
+    """2026-12-06：多检出一道线会留下"又矮又空"的行，下面所有行整体错位一格。"""
+
+    @staticmethod
+    def _grid():
+        from pdf2word.core.scan_table import Grid
+
+        # 正常行高 54；第 3 段只有 20 高（假线造成）
+        ys = [100, 154, 208, 228, 282, 336, 390]
+        return Grid(xs=[100, 400, 700], ys=ys, bbox=(100.0, 100.0, 700.0, 390.0))
+
+    def _item(self, top):
+        return {"top": top, "bottom": top + 30}
+
+    def test_thin_empty_band_removed(self):
+        from pdf2word.core.scan_table import drop_thin_empty_rows
+
+        items = [self._item(y) for y in (110, 165, 240, 290, 345)]
+        out = drop_thin_empty_rows(self._grid(), items)
+        self.assertEqual(len(out.ys), 6, msg="假线所在的那道应被剔除")
+
+    def test_thin_band_with_text_kept(self):
+        from pdf2word.core.scan_table import drop_thin_empty_rows
+
+        items = [self._item(y) for y in (110, 165, 212, 240, 290, 345)]
+        out = drop_thin_empty_rows(self._grid(), items)
+        self.assertEqual(len(out.ys), 7, msg="格里有字就是真行，不能删")

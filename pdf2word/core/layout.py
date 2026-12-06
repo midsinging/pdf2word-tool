@@ -181,9 +181,12 @@ def clean_table(data):
     n_cols = max(len(r) for r in rows)
     rows = [r + [None] * (n_cols - len(r)) for r in rows]
 
-    # 2. 找出全空列
+    # 2. 找出全空列（表头有字的列不删，见 _protected_cols）
+    protected = _protected_cols(rows)
     empty_cols = []
     for j in range(n_cols):
+        if j in protected:
+            continue
         if all(not (r[j] or "").strip() for r in rows):
             empty_cols.append(j)
 
@@ -254,16 +257,33 @@ def detect_orphan_title_rows(data):
     return idxs
 
 
+def _protected_cols(rows):
+    """
+    表头（首行）有字的列 = 表结构定义了的列，任何"空列清理"都不许删。
+
+    2026-12-06 实测：地价表「地区 + 区片1..区片10」共 11 列，多数行只填到区片3、4，
+    区片5~10 整列为空。按"全空列"规则删掉后，11 列变 6 列，用户看到的是缺列的表。
+    空单元格是数据（没这个区片价），不是结构；表头写了这一列，就说明这一列存在。
+    """
+    if not rows:
+        return set()
+    head = rows[0]
+    return {j for j, c in enumerate(head) if (c or "").strip()}
+
+
 def drop_sparse_columns(rows, min_fill=0.15):
     """
     删除"稀疏列"：该列绝大多数单元格为空。
     解决表格被识别多出一列空列的问题。
     与全空列不同，稀疏列允许个别行有内容（如分隔线被误判）。
+    表头有字的列不删（见 _protected_cols）。
     """
     if not rows:
         return rows, []
     n_cols = max(len(r) for r in rows)
     rows = [r + [None] * (n_cols - len(r)) for r in rows]
+
+    protected = _protected_cols(rows)
 
     # 统计每列的填充率与内容长度
     col_stats = []
@@ -275,6 +295,8 @@ def drop_sparse_columns(rows, min_fill=0.15):
 
     drop = set()
     for j, rate, max_len in col_stats:
+        if j in protected:
+            continue
         # 填充率低且内容都很短 -> 判定为伪列（分隔线/边框噪声）
         if rate <= min_fill and max_len <= 8:
             drop.add(j)
@@ -292,14 +314,18 @@ def drop_empty_columns_strict(rows):
     删除"结构性空列"：该列在所有行中都为空。
     与稀疏列的区别：稀疏列允许个别行有短内容，
     结构性空列则是完全无内容，通常是两个不同表格被合并识别所致。
+    表头有字的列不删（见 _protected_cols）。
     """
     if not rows:
         return rows, []
     n_cols = max(len(r) for r in rows)
     rows = [r + [None] * (n_cols - len(r)) for r in rows]
 
+    protected = _protected_cols(rows)
     empty = set()
     for j in range(n_cols):
+        if j in protected:
+            continue
         if all(not (r[j] or "").strip() for r in rows):
             empty.add(j)
 
@@ -461,9 +487,13 @@ def is_real_table(data):
     if avg_len > 90:
         return False, f"avg_len_too_long({avg_len:.0f})"
 
-    # 填充率过低 -> 误框
+    # 填充率过低 -> 误框。但"表头齐全的数据表"除外：
+    # 2026-12-06 实测地价表（18 行 × 11 列）填充率只有 0.26 —— 多数区片没有报价，
+    # 空格子本身就是数据。表头 11 个格子全写了列名，结构是明确的，不能按密度判伪。
     fill_rate = filled / total if total else 0
-    if fill_rate < 0.35:
+    header_cells = [(c or "").strip() for c in data[0]]
+    header_fill = sum(1 for c in header_cells if c) / max(len(header_cells), 1)
+    if fill_rate < 0.35 and header_fill < 0.5:
         return False, f"low_fill({fill_rate:.2f})"
 
     # 关键：真表格应该有多个非空列。若只有 1~2 列有内容、其余全空，说明是文本块
@@ -479,9 +509,18 @@ def is_real_table(data):
 
 def find_tables_robust(page, strategies=None):
     """
-    多策略尝试表格识别，返回最合理的结果。
-    解决装饰性横线被当成表格边框导致列数错位的问题。
-    只保留通过"真表格"校验的表格。
+    多策略尝试表格识别，按"策略分级"取结果（不是按评分混合排序）。
+
+    2026-12-06 修正：原实现把所有策略的候选放一起评
+    `fill_rate*10 + 3(lines 加分) - 数量惩罚`。问题在于**填充率对"少认列"有系统性偏好**：
+    文字对齐策略认不出空列，格子少了、空格也少了，填充率反而虚高。
+    实测地价表（地区 + 区片1..10 共 11 列）：lines 策略 14 行 × 11 列 / 填充 0.46 得分 7.10，
+    text 策略 12 行 × 6 列 / 填充 0.76 得分 7.14 —— 以 0.04 之差胜出，
+    结果 11 列被砍成 6 列，表头还被挤出表格变成正文。
+
+    真实边框一定比"按文字位置猜"可靠，所以改成**分级**：上一级策略只要产出
+    通过校验的表，就不再看下一级；只有在上一级什么都拿不到时才降级。
+    同一级内仍然按填充率选（填充率在同级之间比较才有意义）。
     """
     if strategies is None:
         # lines 策略基于真实边框线，最准确，优先
@@ -494,8 +533,6 @@ def find_tables_robust(page, strategies=None):
                       "min_words_vertical": 2}),
         ]
 
-    best = None
-    best_score = -1
     rejected = []
 
     for name, st in strategies:
@@ -521,29 +558,29 @@ def find_tables_robust(page, strategies=None):
         if not valid:
             continue
 
-        # 评分：lines 策略优先，填充率越高越好
-        total_cells = 0
-        filled = 0
+        # 本级策略有效——在本级内按填充率取最优，不再降级尝试
+        best_in_tier = None
+        best_fill = -1.0
         for t in valid:
             try:
                 d = t.extract()
             except Exception:
                 continue
+            total_cells = 0
+            filled = 0
             for row in d:
                 for c in row:
                     total_cells += 1
                     if (c or "").strip():
                         filled += 1
-        if total_cells == 0:
-            continue
-        fill_rate = filled / total_cells
-        # lines 策略加 3 分基础分，text 策略不加
-        bonus = 3.0 if name.startswith("lines") else 0.0
-        score = fill_rate * 10 + bonus - len(valid) * 0.5
-        if score > best_score:
-            best_score = score
-            best = (valid, st, fill_rate)
+            if total_cells == 0:
+                continue
+            fill_rate = filled / total_cells
+            if fill_rate > best_fill:
+                best_fill = fill_rate
+                best_in_tier = t
+        if best_in_tier is not None:
+            # 一页多表：本级策略认出的所有合法表一起返回（各自独立建表）
+            return valid, st, best_fill, rejected
 
-    if best is None:
-        return [], None, 0.0, rejected
-    return best[0], best[1], best[2], rejected
+    return [], None, 0.0, rejected

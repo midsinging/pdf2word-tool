@@ -6,6 +6,7 @@ from __future__ import annotations
 import unittest
 
 from pdf2word.core.layout import (
+    find_tables_robust,
     fix_table,
     is_new_para_start,
     is_real_table,
@@ -247,3 +248,82 @@ class TableSplitTest(unittest.TestCase):
     def test_short_table_is_untouched(self):
         rows = [["a", "b"], ["c"], ["d", "e"]]
         self.assertEqual(split_inconsistent_table(rows), [rows])
+
+
+class TableStructureRegressionTest(unittest.TestCase):
+    """
+    2026-12-06：对照 WPS 产物发现的现状差距（地价表 11 列被砍成 6 列）。
+
+    两处根因：
+      1. 表头写了列名、但整列没数据的"空数据列"被当伪列删掉 —— 空是数据，不是结构；
+      2. 策略评分按填充率，而"少认列"会让填充率虚高 —— text 策略以 0.04 分险胜 lines。
+    """
+
+    @staticmethod
+    def _land_price_table():
+        """地价表原型：地区 + 区片1..6，多数行只填到区片3，后面整列为空。"""
+        header = ["地 区"] + [f"区片{i}" for i in range(1, 7)]
+        rows = [
+            ["藁城区", "151000", "130000", "128000", "", "", ""],
+            ["鹿泉区", "128000", "111000", "96000", "", "", ""],
+            ["栾城区", "148000", "128000", "126000", "", "", ""],
+        ]
+        return [header] + rows
+
+    def test_header_defined_empty_columns_survive(self):
+        out = fix_table(self._land_price_table())
+        self.assertEqual(len(out["tables"]), 1)
+        cols = max(len(r) for r in out["tables"][0])
+        self.assertEqual(cols, 7, msg="表头点名的列不能因为没数据被删")
+
+    def test_all_empty_header_column_still_dropped(self):
+        """表头也没写的空列才是伪列（老行为不能丢）。"""
+        data = [
+            ["序号", None, "项目"],
+            ["1", None, "改造"],
+            ["2", None, "更换"],
+        ]
+        out = fix_table(data)
+        cols = max(len(r) for r in out["tables"][0])
+        self.assertEqual(cols, 2)
+
+    def test_full_header_allows_low_fill(self):
+        """自地板：表头每一列都有字，填充率 0.26 也是真表格。"""
+        header = ["地 区"] + [f"区片{i}" for i in range(1, 11)]
+        rows = [["古冶区", "75000"] + [""] * 9 for _ in range(17)]
+        ok, reason = is_real_table([header] + rows)
+        self.assertTrue(ok, msg=reason)
+
+    def test_sparse_header_still_low_fill_rejected(self):
+        """表头只有 1 个格子的空网格，还是伪表格。"""
+        data = [["标题", None, None, None]] + [["内容", None, None, None] for _ in range(8)]
+        ok, _ = is_real_table(data)
+        self.assertFalse(ok)
+
+    def test_lines_strategy_beats_fatter_text_strategy(self):
+        """真边框策略优先：text 策略填充率更高也不许翻盘。"""
+        lines_rows = [
+            ["序号", "名称", "地址", "负责人", "电话", "备注1", "备注2"],
+            ["1", "甲", "街 1 号", "张三", "139", "", ""],
+            ["2", "乙", "街 2 号", "李四", "138", "", ""],
+        ]
+        text_rows = [["1", "甲", "街 1 号"], ["2", "乙", "街 2 号"]]
+
+        class _FakeTable:
+            def __init__(self, rows):
+                self._rows = rows
+                self.bbox = (0, 0, 100, 100)
+
+            def extract(self):
+                return self._rows
+
+        class _FakePage:
+            def find_tables(self, table_settings=None):
+                name = (table_settings or {}).get("vertical_strategy")
+                if name == "lines":
+                    return [_FakeTable(lines_rows)]
+                return [_FakeTable(text_rows)]
+
+        tables, strategy, _fill, _rej = find_tables_robust(_FakePage())
+        self.assertEqual(strategy["vertical_strategy"], "lines")
+        self.assertEqual(len(tables[0].extract()[0]), 7)

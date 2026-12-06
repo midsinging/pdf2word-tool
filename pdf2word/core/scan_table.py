@@ -63,6 +63,8 @@ MERGE_SEG_PAD = 4  # 线段两端内缩，避开格角的墨点
 # 线检测核长（相对页面尺寸）
 H_KERNEL_DIV = 30
 V_KERNEL_DIV = 30
+# 线投影峰值阈值：取最强线的比例（见 _project_positions 注释）
+LINE_PEAK_RATIO = 0.22
 
 
 @dataclass
@@ -132,7 +134,13 @@ def _project_positions(mask: np.ndarray, axis: int, min_len: int) -> List[int]:
     proj = mask.sum(axis=axis) / 255.0
     if proj.size == 0 or proj.max() <= 0:
         return []
-    thr = max(proj.max() * 0.5, min_len)
+    # 阈值取最强线的 30%，不是 50%。表格外框是整幅最长的线，被文字打断的细线
+    # 只有它的 0.33~0.48（实测 22 页名单表：26 道横线里 5 道强度在此区间），
+    # 按 0.5 卡会把它们当噪声丢掉 → 每两行并成一行。
+    # 多进来的短横线（下划线、装饰线）活不到最后：网格还要过"填充率/行列覆盖率"校验，
+    # 不成立就整页退回文字输出，不会产出错表。
+    thr = max(proj.max() * LINE_PEAK_RATIO, min_len)
+
     idx = np.where(proj > thr)[0]
     groups: List[List[int]] = []
     for i in idx:
@@ -191,6 +199,68 @@ def count_lines(pil, gray: Optional[np.ndarray] = None) -> Tuple[int, int]:
     return len(ys), len(xs)
 
 
+def repair_missing_lines(
+    positions: Sequence[int],
+    min_size: int,
+    proj: Optional[np.ndarray] = None,
+    min_strength: float = 0.0,
+) -> List[int]:
+    """
+    按行（列）间距补齐漏检的线。
+
+    背景：投影阈值取的是"最强线的一半"，表格底部整幅外框最强，比它弱的细线就漏了。
+    实测 22 页名单表（26 道横线）：按 0.5×最强 只检出 21 道，漏的 5 道强度只有最强的
+    0.33~0.48 —— 结果每两行并成一行。
+
+    做法：以相邻间距的中位数作为标准行距 p，某一段间距接近 k·p（k≥2）就按等分插回 k-1 道。
+
+    两道保险，防止把"本来就高的行"劈开：
+      1. 传入 proj 时，先看该位置有没有墨迹（投影强度 < min_strength 就不补）。
+         表头合并行有两行文字，高度是普通行的 2 倍，光看间距必然误判成"漏了一道线"
+         —— 实测把散乱污汇总表 23 行补成了 24 行。没墨迹的位置就不该有线。
+      2. 补出来的位置若确实无线，后续 find_merged_rects 会按"线缺失"判成合并再并回去。
+    """
+    if len(positions) < 3:
+        return list(positions)
+    p = float(np.median(np.diff(positions)))
+    if p < min_size:
+        return list(positions)
+    out = [int(positions[0])]
+    for i in range(len(positions) - 1):
+        a, b = int(positions[i]), int(positions[i + 1])
+        gap = b - a
+        k = int(round(gap / p))
+        if k >= 2 and abs(gap / p - k) <= 0.25 and gap >= min_size * k:
+            step = gap / k
+            for j in range(1, k):
+                y = int(round(a + j * step))
+                if proj is not None and min_strength > 0:
+                    lo, hi = max(y - 1, 0), min(y + 2, len(proj))
+                    if float(proj[lo:hi].max(initial=0.0)) < min_strength:
+                        continue  # 该处无墨迹 = 合并行，不是漏线
+                out.append(y)
+        out.append(b)
+    return out
+
+
+def widths_look_merged(widths) -> bool:
+    """
+    列宽是否像"两列被并成一列"（倾斜/断线的典型产物）。
+
+    判据要同时满足两条才算：最宽列超过中位数的 MAX_WIDTH_SPREAD 倍，
+    且明显压过第二宽的列（>1.8 倍）。只满足第一条是真实表格的常态 ——
+    公文表里序号列只有几十像素、名称列几百像素，实测 2.44 倍很正常；
+    但那时第二宽列也在同一量级，不会被误判成"并列"。
+    """
+    arr = np.asarray(list(widths), dtype=float)
+    if arr.size < 2:
+        return False
+    widest = float(arr.max())
+    second = float(np.sort(arr)[-2])
+    median_w = max(float(np.median(arr)), 1.0)
+    return widest / median_w > MAX_WIDTH_SPREAD and widest / max(second, 1.0) > 1.8
+
+
 def detect_grid(pil, gray: Optional[np.ndarray] = None):
     """从图像里找网格。返回 (网格或 None, 失败原因, (横线数, 竖线数))。"""
     gray = _to_gray(pil) if gray is None else gray
@@ -200,8 +270,11 @@ def detect_grid(pil, gray: Optional[np.ndarray] = None):
 
     bw = _binarize(gray)
     horiz, vert = _line_masks(bw)
-    ys = _project_positions(horiz, 1, min_len=max(30, w // 20))
-    xs = _project_positions(vert, 0, min_len=max(30, h // 20))
+    min_len_h = max(30, w // 20)
+    min_len_v = max(30, h // 20)
+    proj_h = horiz.sum(axis=1) / 255.0
+    ys = _project_positions(horiz, 1, min_len=min_len_h)
+    xs = _project_positions(vert, 0, min_len=min_len_v)
     line_counts = (len(ys), len(xs))
 
     if len(ys) < 3 or len(xs) < 3:
@@ -223,6 +296,10 @@ def detect_grid(pil, gray: Optional[np.ndarray] = None):
 
     xs = _squeeze(xs, MIN_CELL_W)
     ys = _squeeze(ys, MIN_CELL_H)
+    # 细线漏检会并行（实测 26 行只剩 20 行），按行距补回来；列方向不动，
+    # 补竖线会造出空列再触发"放大补识别"，风险比漏行大。
+    # 只在真的有（弱）墨迹的位置补：表头合并行本来就高，光看间距会误判成漏线。
+    ys = repair_missing_lines(ys, MIN_CELL_H, proj_h, float(min_len_h))
     if len(xs) < 3 or len(ys) < 3:
         return None, "grid_too_small", line_counts
 
@@ -432,6 +509,39 @@ def _rescue_empty_cells(pil, grid: "Grid", table, merges, cell_ocr) -> List[List
     return table
 
 
+def drop_thin_empty_rows(grid: "Grid", items: Sequence[dict]) -> "Grid":
+    """
+    去掉"又矮又空"的行——多检出一道线造成的假行。
+
+    2026-12-06 实测：22 页名单表里 4 页多出一行，位置在表格中部，整行 5 个格子全空，
+    高度只有正常行的六成 —— 因为它下面所有行整体下移一格，逐格比对时错位看起来像"差 30 格"。
+    判据三条同时成立才删：格高 < 0.6×行高中位数、带内没有任何文字块、删完还剩 3 道线以上。
+    待填空白表单不受影响：那种表是"有格无字"，但格高正常。
+    """
+    ys = list(grid.ys)
+    if len(ys) < 4 or not items:
+        return grid
+
+    heights = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+    med = float(np.median(heights))
+    if med <= 0:
+        return grid
+    centers = [(it["top"] + it["bottom"]) / 2.0 for it in items if it.get("top") is not None]
+
+    keep = [ys[0]]
+    for i in range(1, len(ys) - 1):
+        band_lo, band_hi = ys[i], ys[i + 1]
+        thin = (band_hi - band_lo) < med * 0.6
+        empty = not any(band_lo <= c <= band_hi for c in centers)
+        if thin and empty and len(ys) - len(keep) > 3:
+            continue  # 这道线是假的，连它带的窄行一起丢掉
+        keep.append(ys[i])
+    keep.append(ys[-1])
+    if len(keep) == len(ys):
+        return grid
+    return Grid(xs=grid.xs, ys=keep, bbox=(grid.bbox[0], float(keep[0]), grid.bbox[2], float(keep[-1])))
+
+
 def rebuild_table(pil, items: Sequence[dict], cell_ocr=None) -> TableResult:
     """
     扫描页表格重建入口。
@@ -461,8 +571,12 @@ def rebuild_table(pil, items: Sequence[dict], cell_ocr=None) -> TableResult:
                 ok=False, reason=f"skewed({skew:.1f}deg)", grid=grid, skew_deg=skew, likely=True
             )
 
-        widths = np.diff(grid.xs)
-        if len(widths) and widths.max() / max(np.median(widths), 1) > MAX_WIDTH_SPREAD:
+        # 列宽极不均不能单独作为否决理由。
+        # 2026-12-06 实测：22 页名单表（序号｜名称｜地址｜负责人｜电话）序号列只有 52px、
+        # 名称列 349px，max/median = 2.44 刚过 2.4 的老阈值 → 整页被判 grid_irregular，
+        # 12 页表全部退回散段输出。真实公文表的窄序号列、宽备注列是常态。
+        # 真正要拦的是"倾斜把两列并成一列"：那种情况最宽列会明显压过第二宽列。
+        if widths_look_merged(np.diff(grid.xs)):
             return TableResult(
                 ok=False, reason="grid_irregular", grid=grid, skew_deg=skew,
                 likely=False,  # 结构本身已不可信，报出去只会让用户困惑
@@ -470,6 +584,8 @@ def rebuild_table(pil, items: Sequence[dict], cell_ocr=None) -> TableResult:
 
         # 合并单元格：先从线缺失推断，再按"真实存在的线"切跨格框，最后填格。
         # 顺序不能反 —— 切框要先知道哪些线是合并区内部的假线。
+        # 多检出的假线会留下"又矮又空"的行，先剔掉，否则下面所有行整体错位一格。
+        grid = drop_thin_empty_rows(grid, items)
         bw = _binarize(gray)
         horiz, vert = _line_masks(bw)
         merges = find_merged_rects(horiz, vert, grid)
