@@ -8,6 +8,7 @@
 import unittest
 
 import numpy as np
+from PIL import Image
 
 from pdf2word.core import formpage as F
 
@@ -120,6 +121,65 @@ class TestSlope(unittest.TestCase):
             y = 30 + int((x - 100) * 0.05)
             img[y:y + 10, x] = 0
         self.assertGreater(abs(F._band_slope(img)), 0.01)
+
+
+class TestRescanUnmap(unittest.TestCase):
+    """
+    补识别的剪切逆变换必须与剪切用同一个坐标系（2026-12-06 自查实测）。
+
+    剪切 `_shear_crop` 是在**裁剪局部 x** 上做的（warpAffine 的 x 从 0 起），
+    逆变换却拿**页坐标**的中线去乘 k —— 两者差一个 k·L（L=裁剪左缘），
+    斜页上实测偏差 7.3px（k=0.05、L=146），极端 20~40px：
+    足以让「重叠过半」的去重判据失效（重复段落），
+    也超过 OCR_LINE_TOL=14 的聚行容差（行被并进错误的段）。
+    """
+
+    def test_逆变换参考的是裁剪中线而不是页坐标中线(self):
+        from unittest import mock
+
+        from pdf2word.core import scanpage
+
+        # 斜墨带：x 150→550，斜率 0.05，厚 14px（跨页中线，斜率才估得出）
+        k = 0.05
+        img = np.full((220, 600), 255, dtype=np.uint8)
+        for x in range(150, 550):
+            y = int(round(50 + (x - 150) * k))
+            img[y:y + 14, x] = 0
+        pil = Image.fromarray(img)
+
+        class FakeOcr:
+            text_score = 0.9
+
+            def text_recognizer(self, _imgs):
+                return [("测试文本", 0.9)], None
+
+        # 斜率与切段都固定，误差只可能来自逆变换的参考 x
+        stats = {}
+        items = [
+            {"text": "远处的一行假文字", "x0": 10, "x1": 80, "top": 200, "bottom": 215,
+             "score": 0.9, "weak": False}
+        ]
+        with mock.patch.object(scanpage, "get_ocr", return_value=FakeOcr()), \
+                mock.patch.object(F, "_band_slope", return_value=k), \
+                mock.patch.object(F, "split_band", return_value=[(5, 25)]):
+            out = F.rescan_missing_lines(pil, items, stats, exclude_boxes=[])
+
+        added = [it for it in out if it is not items[0]]
+        self.assertEqual(len(added), 1, "补识别应产出 1 行")
+        it = added[0]
+
+        # 裁剪左右缘就存在 item 的 x0/x1 里；裁剪顶 = 墨带顶 - 6（rescan 的留边）
+        band_top = F.ink_bands(np.asarray(pil.convert("L")))[0][0]
+        crop_top = band_top - 6
+        crop_w = it["x1"] - it["x0"]
+        expected_top = crop_top + 5 + k * crop_w / 2.0
+        self.assertAlmostEqual(
+            it["top"], expected_top, delta=1.0,
+            msg=f"逆变换参考了页坐标中线（偏差 {it['top'] - expected_top:+.1f}px），"
+                "剪切在裁剪局部坐标里做，参考 x 必须也是裁剪局部的",
+        )
+        # 段高不受参考 x 影响（k·x 在上下边相减时抵消），顺带锁住
+        self.assertAlmostEqual(it["bottom"] - it["top"], 20.0, delta=0.5)
 
 
 if __name__ == "__main__":

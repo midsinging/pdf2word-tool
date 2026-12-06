@@ -141,6 +141,7 @@ class PageImageSource:
         self._password = password
         self._reader = None
         self._failed = False
+        self.failure_reason: Optional[str] = None
 
     def page(self, index: int):
         if self._failed:
@@ -149,17 +150,30 @@ class PageImageSource:
             try:
                 reader = pypdf.PdfReader(self._path)
                 if getattr(reader, "is_encrypted", False):
-                    if not self._password:
-                        raise ValueError("加密件未提供密码")
-                    reader.decrypt(self._password)
+                    # 先试给定密码，再试**空用户密码**。
+                    # 「仅限制编辑」的 PDF（所有者密码有、用户密码为空）非常常见：
+                    # 预检不需要密码就能打开，所以 convert() 拿到的 password 是 None。
+                    # 早先这里把"没有密码"直接判死，导致整份文件的内嵌图被全部丢弃，
+                    # 而且连一条跳过原因都不记 —— 提示语一个字不提，用户不知道少了图。
+                    candidates = [self._password, ""] if self._password else [""]
+                    for pw in candidates:
+                        try:
+                            if reader.decrypt(pw or ""):
+                                break
+                        except Exception:
+                            continue
+                    else:
+                        raise ValueError("加密件没有可用密码")
                 self._reader = reader
             except Exception:
                 self._failed = True
+                self.failure_reason = "source_unavailable"
                 return None
         try:
             return self._reader.pages[index]
         except Exception:
             self._failed = True
+            self.failure_reason = "source_unavailable"
             return None
 
 
@@ -220,7 +234,16 @@ def convert(
                     landscape = _media_landscape(page)
                     sections.begin(landscape)
                     # 有图才去开 pypdf：纯文字件不为插图多付解析成本
-                    pdf_page = image_src.page(i) if page.images else None
+                    pdf_page = None
+                    if page.images:
+                        pdf_page = image_src.page(i)
+                        if pdf_page is None:
+                            # 取图通道不可用（pypdf 读不懂结构 / 解不开加密）。
+                            # 必须记一笔跳过原因：早先这里是静默的，
+                            # 用户拿到一份一张图都没有的 docx，提示语却什么都不说。
+                            reasons = stats.setdefault("image_skip_reasons", {})
+                            key = image_src.failure_reason or "source_unavailable"
+                            reasons[key] = reasons.get(key, 0) + 1
                     convert_text_page(page, doc, stats, mode, pdf_page=pdf_page)
                 if landscape:
                     stats["landscape_pages"] += 1

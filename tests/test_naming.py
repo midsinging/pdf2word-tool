@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 
 from pdf2word.infra import naming
@@ -93,6 +94,60 @@ class NamingTest(unittest.TestCase):
         self._touch("报告(1).docx")
         final = naming.resolve_before_save(reserved)
         self.assertEqual(os.path.basename(final), "报告(2).docx")
+
+    def test_concurrent_reservation_never_collides(self):
+        """
+        -j N 并发时，同名 PDF 绝不能拿到同一个输出路径。
+
+        2026-12-06 实测复现过：占位是"先查空闲、再登记"两步，中间没有锁，
+        多个线程同时冲进来会都查到「报告.docx 空闲」并登记同一个名字，
+        随后写盘互相覆盖 —— 违反"绝不覆盖已有文件"。
+        """
+        src = self._touch("报告.pdf")
+        workers = 8
+        barrier = threading.Barrier(workers)  # 让所有线程同一瞬间冲进 reserve
+        results: list[str] = []
+        guard = threading.Lock()
+
+        def work():
+            barrier.wait()
+            path = naming.reserve_output_path(src, self.tmp)
+            with guard:
+                results.append(path)
+
+        threads = [threading.Thread(target=work) for _ in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(len(results), workers)
+        self.assertEqual(
+            len(set(results)), workers, f"并发占位撞名了：{sorted(results)}"
+        )
+
+    def test_concurrent_reserve_path_never_collides(self):
+        """拆分路径同理：多个分段同时占位也不能撞名（这条最危险，占完立刻写盘）。"""
+        workers = 8
+        barrier = threading.Barrier(workers)
+        results: list[str] = []
+        guard = threading.Lock()
+
+        def work():
+            barrier.wait()
+            path = naming.reserve_path(self.tmp, "报告_第01-03页", ".pdf")
+            with guard:
+                results.append(path)
+
+        threads = [threading.Thread(target=work) for _ in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(
+            len(set(results)), workers, f"并发占位撞名了：{sorted(results)}"
+        )
 
 
 if __name__ == "__main__":

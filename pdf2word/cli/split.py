@@ -25,6 +25,7 @@ from .. import __version__
 from ..core.pagespec import MODE_EVERY, MODE_PARTS, MODE_RANGES, build_plan
 from ..core.splitter import split_pdf
 from ..infra.errors import Pdf2WordError
+from ..infra.naming import reset_reservations
 from ..infra.report import BatchReport, TaskResult, status_for_error
 from .main import (
     EXIT_OK,
@@ -196,6 +197,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     interactive = not args.no_prompt and sys.stdin is not None and sys.stdin.isatty()
     resolver = PasswordResolver(args.password, interactive, printer)
+
+    # 与 cli/main.py、cli/xlsx.py 保持一致：每批开跑前清空占位。
+    # 早先只有这里漏了，同进程内第二次调用（脚本/测试复用 main()）会带着
+    # 上一批的占位，导致本该叫「报告_第01-03页.pdf」的分段无谓跳号。
+    reset_reservations()
 
     report = BatchReport()
     t0 = time.time()

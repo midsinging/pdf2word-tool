@@ -256,7 +256,11 @@ def rescan_missing_lines(pil, items, stats: dict, exclude_boxes=()) -> list:
     gray = np.asarray(pil.convert("L"))
     h, w = gray.shape[:2]
 
-    from .scanpage import get_ocr
+    # 与 scanpage 共用同一把 OCR 串行锁：CLI 支持 -j 并发（多个文件同时转），
+    # RapidOCR 的推理会话没有线程安全保证。这里早先漏了锁，是全链路唯一
+    # 一处不加锁的 OCR 调用 —— 并发跑扫描件时会和别的线程抢同一个 onnx 会话。
+    # 只能函数内导入：scanpage 在模块顶层就 import 了 formpage，顶层反向导入会成环。
+    from .scanpage import get_ocr, _ocr_lock
 
     ocr = get_ocr()
     added = []
@@ -289,7 +293,8 @@ def rescan_missing_lines(pil, items, stats: dict, exclude_boxes=()) -> list:
                 continue
             big = cv2.resize(seg[:, :, ::-1], None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
             try:
-                recs, _ = ocr.text_recognizer([big])
+                with _ocr_lock:
+                    recs, _ = ocr.text_recognizer([big])
             except Exception:
                 continue
             if not recs:
@@ -298,18 +303,29 @@ def rescan_missing_lines(pil, items, stats: dict, exclude_boxes=()) -> list:
             text, score = _clean(str(text).strip()), float(score)
             if not text or score < RESCAN_MIN_SCORE:
                 continue
-            if _is_duplicate(added, items, text, sy0 + top, sy1 + top):
+            # 剪切的逆变换：y_page = y_local + top + k·x。注意 **x 是裁剪局部坐标** ——
+            # _shear_crop 是在裁剪数组上做的（warpAffine 的 x 从 0 起），不是页坐标。
+            # 参考 x 取裁剪中线（行是斜的，单一 y 值只能代表中线处）：
+            #   y_top = top + sy0 + k·(crop_w/2)
+            # 早先这里拿**页坐标**的中线 (L+R)/2 去乘 k，与剪切差一个 k·L
+            # （L=裁剪左缘；斜页上实测 7.3px，极端 20~40px）—— 去重要用**换算回页坐标**
+            # 的上下边，不能拿带内局部坐标去比：斜页上两者差 k·cx（1.1° 时约 11px），
+            # 正好和"重叠过半"的判据同量级，会把重复行判成不重复（实测重复段落就出在这）。
+            x_left = max(x0 - 4, 0)
+            x_right = min(x1 + 4, w)
+            cx = (x_right - x_left) / 2.0
+            y_top = float(top + sy0 + k * cx)
+            y_bottom = float(top + sy1 + k * cx)
+            if _is_duplicate(added, items, text, y_top, y_bottom):
                 continue
-            cx = (max(x0 - 4, 0) + min(x1 + 4, w)) / 2.0
-            # 剪切的逆变换：y_page = y_local + top + k·x
             added.append(
                 {
                     "text": text,
                     "score": score,
-                    "x0": float(max(x0 - 4, 0)),
-                    "x1": float(min(x1 + 4, w)),
-                    "top": float(top + sy0 + k * cx),
-                    "bottom": float(top + sy1 + k * cx),
+                    "x0": float(x_left),
+                    "x1": float(x_right),
+                    "top": y_top,
+                    "bottom": y_bottom,
                     "weak": False,
                 }
             )

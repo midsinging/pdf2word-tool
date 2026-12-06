@@ -15,15 +15,25 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import Iterable, Optional, Set
 
 # 同一批次内已占用的输出路径
 _reserved: Set[str] = set()
 
+# 「查空闲 → 登记占位」必须整体原子化。
+# CLI 三个入口都有 -j N 并发，早先这里是无锁的：两个线程同时为同名 PDF 占位时，
+# 都查到"报告.docx 空闲"、都登记同一个名字（实测复现），随后写盘互相覆盖。
+# 而 resolve_before_save 只查磁盘、不查内存占位，拦不住这种同批内撞名 ——
+# 拆分路径尤其危险：reserve_path 之后立刻写盘，没有任何补救机会。
+# 所以锁要覆盖所有「读 _reserved + 改 _reserved」的组合。
+_lock = threading.Lock()
+
 
 def reset_reservations() -> None:
     """清空占位记录。每批任务开始前调用。"""
-    _reserved.clear()
+    with _lock:
+        _reserved.clear()
 
 
 def _taken(path: str) -> bool:
@@ -62,8 +72,9 @@ def reserve_output_path(
     os.makedirs(directory, exist_ok=True)
 
     stem = os.path.splitext(os.path.basename(src_abs))[0]
-    path = _first_free(directory, stem, ext)
-    _reserved.add(path)
+    with _lock:
+        path = _first_free(directory, stem, ext)
+        _reserved.add(path)
     return path
 
 
@@ -76,8 +87,9 @@ def reserve_path(directory: str, stem: str, ext: str = ".pdf") -> str:
     """
     directory = os.path.abspath(directory)
     os.makedirs(directory, exist_ok=True)
-    path = _first_free(directory, stem, ext)
-    _reserved.add(path)
+    with _lock:
+        path = _first_free(directory, stem, ext)
+        _reserved.add(path)
     return path
 
 
@@ -87,6 +99,10 @@ def resolve_before_save(path: str) -> str:
 
     如果占位的路径此刻已被别的文件占用，重新挑一个不冲突的路径并更新占位。
     正常情况下直接原样返回 path。
+
+    注意这里**只查磁盘**：调用方自己的占位就在 _reserved 里，若把内存占位也当成
+    "已被占用"，每次都会无谓地跳号。同批内的撞名由 reserve_* 里的锁保证，
+    这里只需要防"占位之后、写入之前被别的程序抢占了同名文件"。
     """
     directory = os.path.dirname(path)
     stem, ext = os.path.splitext(os.path.basename(path))
@@ -98,20 +114,23 @@ def resolve_before_save(path: str) -> str:
         if tail[:-1].isdigit() and head:
             base = head
 
-    if not os.path.exists(path):
-        return path
+    with _lock:
+        if not os.path.exists(path):
+            return path
 
-    new_path = _first_free(directory, base, ext, start=1)
-    _reserved.discard(path)
-    _reserved.add(new_path)
-    return new_path
+        new_path = _first_free(directory, base, ext, start=1)
+        _reserved.discard(path)
+        _reserved.add(new_path)
+        return new_path
 
 
 def release(path: str) -> None:
     """转换失败时释放占位，避免后续文件无谓跳号。"""
-    _reserved.discard(path)
+    with _lock:
+        _reserved.discard(path)
 
 
 def reserved_paths() -> Iterable[str]:
     """当前批次已占位的路径（只读视图，供测试与界面使用）。"""
-    return tuple(sorted(_reserved))
+    with _lock:
+        return tuple(sorted(_reserved))

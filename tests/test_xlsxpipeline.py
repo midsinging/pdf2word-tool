@@ -338,7 +338,10 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(stats["merged_tables"], 0)
         # 不合并，但要告诉用户"这里可能是同一张表"，并给出补救办法
         self.assertEqual(stats["ambiguous_continuations"], 1)
-        self.assertIn("没有重印表头", " ".join(stats["hints"]["messages"]))
+        msg = " ".join(stats["hints"]["messages"])
+        self.assertIn("没有重印表头", msg)
+        # 全文导出只有一张工作表，旧文案说的"两个工作表"是错的（2026-12-06 自检修正）
+        self.assertNotIn("两个工作表", msg)
 
     def test_two_unrelated_tables_not_flagged_ambiguous(self):
         """不同列数的相邻表不该被误报成"可疑续表"，提示多了也是噪音。"""
@@ -480,6 +483,85 @@ class MixedContentTest(unittest.TestCase):
         stats = convert(pdf, self._out())
         self.assertEqual(stats["mixed_pages"], 0)
         self.assertNotIn("混排", " ".join(stats["hints"]["messages"]))
+
+
+class ScanStreamTest(unittest.TestCase):
+    """
+    扫描件页 -> Excel 内容流的回归测试。
+
+    2026-12-06 自检发现：三期插图上线后，`_scan_page_stream` 仍假设扫描页的内容项
+    只有 table / para，遇到 {"kind": "image"} 直接 `it["para"]` -> KeyError: 'para'。
+    上层把 KeyError 包装成 CorruptedPdfError，用户看到的是「文件可能已损坏」——
+    一份完好的政府采购公告，只因末尾盖了个章，转 Excel 就整体失败。
+    """
+
+    _PARA = {
+        "kind": "para",
+        "para": {"text": "邢台市生态环境局", "x0": 10, "x1": 100, "top": 20,
+                 "bottom": 40, "size": 16, "align": "left", "line_count": 1},
+        "y": 20,
+    }
+    _IMAGE = {"kind": "image", "data": b"\xff\xd8\xff", "w": 60, "h": 60,
+              "x0": 200, "x1": 260, "y": 30}
+    _TABLE = {"kind": "table", "rows": [[ "序号", "名称"], ["1", "甲单位"]],
+              "merges": None, "y": 100}
+
+    def test_image_item_is_skipped_not_crashed(self):
+        from unittest.mock import patch
+
+        from PIL import Image
+
+        from pdf2word.core import xlspipeline
+        from pdf2word.core.xlspipeline import _scan_page_stream, new_stats
+
+        stats = new_stats()
+        seen_kwargs = {}
+
+        def fake_scan_page_items(pil, items, stats_, **kwargs):
+            seen_kwargs.update(kwargs)
+            return [self._PARA, self._IMAGE, self._TABLE]
+
+        with patch.object(
+            xlspipeline, "read_scanned_page",
+            return_value=(Image.new("L", (400, 600), 255),
+                          [{"text": "甲", "score": 0.9, "x0": 1, "x1": 20,
+                            "top": 1, "bottom": 20}], 0),
+        ), patch.object(xlspipeline, "scan_page_items", side_effect=fake_scan_page_items):
+            out = _scan_page_stream(None, 0, 1, stats)
+
+        kinds = [it["kind"] for it in out]
+        self.assertNotIn("image", kinds, msg="Excel 不插图（13.5 第 3 条）")
+        self.assertEqual(kinds, ["para", "table"])
+        self.assertEqual(len(stats["merge_decisions"]), 0)
+        # 关键：必须显式关掉找图，否则"图里的字"会被剔掉，印章压住的落款就丢了
+        self.assertIs(seen_kwargs.get("with_images"), False)
+
+    def test_seal_page_keeps_text_and_produces_no_image(self):
+        """真造一页盖红章的扫描件：Excel 路径不许出图片项，落款文字必须保留。"""
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        from pdf2word.core.pipeline import new_stats as word_stats
+        from pdf2word.core.scanpage import scan_page_items
+
+        img = np.full((1700, 1200, 3), 255, dtype=np.uint8)
+        cv2.circle(img, (850, 1350), 110, (200, 30, 30), -1)  # 数组按 RGB 解释
+        items = [{"text": "落款单位名称是某某委员会办公室", "score": 0.9,
+                  "x0": 700.0, "x1": 1100.0, "top": 1180.0, "bottom": 1250.0}]
+        pil = Image.fromarray(img)
+
+        word = word_stats()
+        word_kinds = [it["kind"] for it in scan_page_items(pil, items, word)]
+        self.assertIn("image", word_kinds, msg="Word 路径应当把这个红章插进去")
+        self.assertGreater(word.get("scan_seals", 0), 0)
+
+        excel = word_stats()
+        excel_items = scan_page_items(pil, items, excel, with_images=False)
+        excel_kinds = [it["kind"] for it in excel_items]
+        self.assertNotIn("image", excel_kinds)
+        self.assertEqual(excel.get("scan_seals", 0), 0)
+        self.assertEqual(excel_kinds, ["para"])
 
 
 class ProseOnlyTest(unittest.TestCase):

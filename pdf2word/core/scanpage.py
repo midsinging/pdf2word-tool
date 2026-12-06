@@ -792,15 +792,21 @@ def _cell_ocr(crop_pil) -> str:
 MAX_SCAN_TABLES = 3  # 一页最多重建几张表（二期）：公文一页极少超过 3 张，多了必是误检
 
 
-def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
+def scan_page_items(pil, items, stats: dict, mode: str = "layout", with_images: bool = True) -> list:
     """
-    一页扫描件 -> 有序内容流（段落 / 表格），Word 与 Excel 共用。
+    一页扫描件 -> 有序内容流（段落 / 表格 / 图片），Word 与 Excel 共用。
 
     顺序：表格上方的段落 -> 表 -> 表后段落 -> 下一张表 …（二期支持一页多表）。
     弱框（小字）只进表格，不进正文 —— 正文宁缺毋滥。
 
     做法：每找到一张表就把该区域涂白再找下一张，最多 MAX_SCAN_TABLES 张。
     涂白用的是副本，当前这张表 OCR 补格仍然裁原图，不会被自己涂掉。
+
+    with_images：是否把扫描件里的照片/印章做成 {"kind": "image"} 内容项。
+    **PDF 转 Excel 必须传 False**（13.5 第 3 条：Excel 只要数据，不插图）：
+      - 少做一遍找图与 JPEG 裁图，扫描件导出快一截；
+      - 更关键的是，不插图就**不能剔掉"图里的字"** —— 印章压住的落款在 Excel 里
+        本该以文字形式保留，剔掉等于丢数据。
     """
     img_w, _ = pil.size
     # 灰度图只算一次：字号/加粗判据要按行裁原始像素量墨密度
@@ -843,6 +849,8 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
 
     if not tables:
         out = _wrap(_paras_from_items(strong, stats, img_w, gray))
+        if not with_images:
+            return out
         return _with_pictures(out, strong, items, pil, [], stats)
 
     # 表之间、表前后的文字各成一段落组：不能跨表聚行，否则表上表下会被合成一段
@@ -857,6 +865,8 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
     tail = [d for d in strong if d["top"] >= cursor]
     out.extend(_wrap(_paras_from_items(tail, stats, img_w, gray)))
     table_boxes = [t.grid.bbox for t in tables] + [h.bbox for h, _r, _c in hits]
+    if not with_images:
+        return out
     return _with_pictures(out, strong, items, pil, table_boxes, stats)
 
 

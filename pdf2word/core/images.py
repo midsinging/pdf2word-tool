@@ -52,6 +52,7 @@ REASON_LABELS = {
     "no_data": "取不出原始数据",
     "undecodable": "图片格式解不开",
     "write_error": "写入失败",
+    "source_unavailable": "取图通道不可用（文件结构或加密解不开）",
 }
 
 

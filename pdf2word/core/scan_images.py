@@ -204,12 +204,12 @@ def find_scan_pictures(pil: Image.Image, items, table_boxes=(), stats: dict = No
         if pic["kind"] == "seal":
             pic["box"] = _expand_to_covered_lines(pic["box"], mask_items, (width, height))
 
-    # 图里的字随图走：把落在图块里的文本块剔掉（≥70% 面积在图内）
+    # 图里的字随图走：把落在图块里的文本块剔掉（≥70% 面积在图内）。
+    # 剔字必须发生在**裁图成功之后**：图没插成（裁剪/编码失败）时字要留下 ——
+    # 早先先剔字再裁图，裁图一失败字也跟着没了，一行字两头都找不着（静默丢字）。
     for pic in pics:
         box = pic["box"]
         inside = [it for it in kept if _inside_ratio(it, box) >= 0.7]
-        pic["covered_items"] = inside
-        kept = [it for it in kept if it not in inside]
         pad = 2
         x0, top, x1, bottom = box
         x0, top = max(x0 - pad, 0), max(top - pad, 0)
@@ -219,6 +219,11 @@ def find_scan_pictures(pil: Image.Image, items, table_boxes=(), stats: dict = No
         except Exception:
             pic["data"] = None
         pic["rect"] = (x0, top, x1, bottom)
+        if pic["data"]:
+            pic["covered_items"] = inside
+            kept = [it for it in kept if it not in inside]
+        else:
+            pic["covered_items"] = []
 
     if stats is not None:
         stats["scan_photos"] = stats.get("scan_photos", 0) + sum(

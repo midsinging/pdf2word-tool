@@ -210,16 +210,15 @@ def _scan_page_stream(pdfium_doc, page_idx: int, page_no: int, stats: dict) -> L
     """扫描件：一页的有序内容流（渲染 -> 转正 -> OCR -> 表格重建），失败原因照实记。"""
     pil, items, _angle = read_scanned_page(pdfium_doc, page_idx, stats)
     stats["photo_scores"].append(estimate_photo_likelihood(pil))
-    for it in items:
-        # 只统计强框：弱框（小字补识别）分低但内容对，算进去会把置信度拉低，
-        # 与「PDF 转 Word」页签的数字对不上（同一份文件两个口径会让人以为哪边坏了）
-        if it.get("weak"):
-            continue
-        stats["ocr_scores"].append(float(it.get("score", 1.0)))
+    # 置信度不在这里按文本块记：段落级的分数由 scan_page_items -> _paras_from_items
+    # 记一次（Word 路径也是这样）。两处都记会让 Excel 的 ocr_avg 把"块分"和"段分"
+    # 混在一个平均里，同一份文件两个页签显示的置信度对不上。
     if not items:
         return []
 
-    page_items = scan_page_items(pil, items, stats)
+    # with_images=False：Excel 不插图（13.5 第 3 条）。顺带避免"图里的字被剔掉" ——
+    # 印章压住的落款在 Excel 里应当以文字保留，剔掉就是丢数据。
+    page_items = scan_page_items(pil, items, stats, with_images=False)
     out: List[dict] = []
     para_chars = 0
     has_table = False
@@ -235,6 +234,11 @@ def _scan_page_stream(pdfium_doc, page_idx: int, page_no: int, stats: dict) -> L
                 merges=it.get("merges"),
             )
             out.append({"kind": "table", "y": it.get("y", 0), "block": blk})
+        elif it["kind"] == "image":
+            # 兜底：正常路径（with_images=False）不会产出图片项。
+            # 早先这里只有 else 分支直接取 it["para"]，扫描件一有印章/照片就
+            # KeyError: 'para' —— 被上层包装成"文件可能已损坏"，整份文件转 Excel 失败。
+            continue
         else:
             para_chars += len(it["para"].get("text", ""))
             out.append(it)

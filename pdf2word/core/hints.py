@@ -324,7 +324,8 @@ def build_xlsx_hints(stats: dict) -> Hints:
     if ambiguous:
         messages.append(
             f"另有 {ambiguous} 处相邻两页的表格列数相同、但下一页没有重印表头，"
-            "已保持为两个工作表（不猜）。如果其实是同一张表，把第二张的内容粘到第一张下面即可。"
+            "已按两张表分别导出、没有合并（不猜）。"
+            "如果其实是同一张表，把后一段的内容粘到前一段下面即可。"
         )
 
     if scanned:

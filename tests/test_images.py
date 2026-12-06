@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import io
+import os
+import shutil
+import tempfile
 import unittest
 from types import SimpleNamespace
 
@@ -209,6 +212,35 @@ class TestScanPictures(unittest.TestCase):
         self.assertEqual(pics, [])
         self.assertEqual(kept, [])
 
+    def test_crop_failure_keeps_text_instead_of_dropping_silently(self):
+        """
+        裁图失败时，落在图里的文字必须留在 kept 里（2026-12-06 自查）。
+
+        早先「先从 kept 剔字、再裁图」，裁图一失败：图被丢弃（data=None 不返回），
+        字也已经从 kept 里剔掉 —— 两头都没了，一行字静默消失。
+        图里的字随图走的前提是**图真的随行**；图没走成，字就得留下。
+        """
+        from unittest import mock
+
+        from pdf2word.core import scan_images
+
+        pil = _synthetic_scan()
+        items = [
+            {"text": "照片下的说明", "x0": 100, "x1": 460, "top": 300, "bottom": 340},
+            {"text": "与图无关的正文", "x0": 80, "x1": 600, "top": 850, "bottom": 880},
+        ]
+        with mock.patch.object(
+            scan_images, "_crop_jpeg", side_effect=OSError("disk full")
+        ):
+            pics, kept = find_scan_pictures(pil, items, stats=new_stats())
+
+        self.assertEqual(pics, [], "裁不出数据的图不该出现在返回里")
+        self.assertIn(
+            "照片下的说明", [k["text"] for k in kept],
+            "图没插成，图里的字却从文字流里消失了 —— 静默丢字",
+        )
+        self.assertIn("与图无关的正文", [k["text"] for k in kept])
+
 
 class TestHintsForImages(unittest.TestCase):
     def test_hint_reports_counts_and_reasons(self):
@@ -228,6 +260,132 @@ class TestHintsForImages(unittest.TestCase):
         from pdf2word.core.hints import build_hints
 
         self.assertEqual(build_hints(new_stats()).messages, [])
+
+
+class TestImageSource(unittest.TestCase):
+    """
+    取图通道（core.pipeline.PageImageSource）的两条硬要求：
+
+      1. 「仅限制编辑」的加密 PDF（所有者密码有、用户密码为空）必须能取图 ——
+         预检不需要密码就能打开它，早先这里把"没有密码"直接判死，
+         导致整份文件的内嵌图被全部丢弃（2026-12-06 实测复现）。
+      2. 取图通道真的不可用时，必须留下跳过原因，不许静默 ——
+         用户拿到一份一张图都没有的 docx，提示语却什么都不说。
+    """
+
+    @staticmethod
+    def _build_pdf(path: str, owner_encrypted: bool) -> None:
+        """造一份「文字版 + 带内嵌图」的 PDF；可选仅所有者密码加密。"""
+        import zlib
+
+        from pypdf import PdfWriter
+        from pypdf.generic import (
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+            StreamObject,
+        )
+
+        img = Image.new("RGB", (400, 300), (255, 255, 255))
+        ImageDraw.Draw(img).rectangle([20, 20, 380, 280], outline=(0, 0, 0), width=8)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=595, height=842)
+        xobj = DecodedStreamObject()
+        xobj.set_data(zlib.compress(buf.getvalue()))
+        for key, value in (
+            ("/Type", NameObject("/XObject")),
+            ("/Subtype", NameObject("/Image")),
+            ("/Width", NumberObject(400)),
+            ("/Height", NumberObject(300)),
+            ("/ColorSpace", NameObject("/DeviceRGB")),
+            ("/BitsPerComponent", NumberObject(8)),
+            ("/Filter", NameObject("/FlateDecode")),
+        ):
+            xobj[NameObject(key)] = value
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/XObject"): DictionaryObject({NameObject("/Im0"): writer._add_object(xobj)})}
+        )
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page[NameObject("/Resources")][NameObject("/Font")] = DictionaryObject(
+            {NameObject("/F1"): writer._add_object(font)}
+        )
+        content = StreamObject()
+        content.set_data(
+            b"BT /F1 14 Tf 72 760 Td (text page with an embedded figure) Tj ET "
+            b"q 300 0 0 225 100 400 cm /Im0 Do Q"
+        )
+        page[NameObject("/Contents")] = writer._add_object(content)
+        if owner_encrypted:
+            writer.encrypt(user_password="", owner_password="ownerpass", algorithm="RC4-128")
+        with open(path, "wb") as f:
+            writer.write(f)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pdf2word_imgsrc_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_owner_password_only_pdf_still_yields_pages(self):
+        """用户密码为空的加密件，取图通道必须照常给出页面对象。"""
+        from pdf2word.core.pipeline import PageImageSource
+
+        plain = os.path.join(self.tmp, "plain.pdf")
+        enc = os.path.join(self.tmp, "owner.pdf")
+        self._build_pdf(plain, owner_encrypted=False)
+        self._build_pdf(enc, owner_encrypted=True)
+
+        src = PageImageSource(enc, password=None)  # 预检不需要密码 -> password 是 None
+        page = src.page(0)
+        self.assertIsNotNone(page, "仅所有者密码的加密件被误判成取不到图")
+        self.assertFalse(src._failed)
+
+    def test_unavailable_source_reports_a_reason(self):
+        """取图通道不可用时要给出原因，供上层记进 image_skip_reasons。"""
+        from pdf2word.core.pipeline import PageImageSource
+
+        broken = os.path.join(self.tmp, "broken.pdf")
+        with open(broken, "wb") as f:
+            f.write(b"not a pdf at all")
+
+        src = PageImageSource(broken, password=None)
+        self.assertIsNone(src.page(0))
+        self.assertTrue(src._failed)
+        self.assertEqual(src.failure_reason, "source_unavailable")
+
+    def test_convert_records_reason_instead_of_dropping_silently(self):
+        """通道不可用时 convert() 必须把原因记进 stats，提示语才说得出"为什么没图"。"""
+        from unittest import mock
+
+        from pdf2word.core import pipeline
+
+        pdf = os.path.join(self.tmp, "with_image.pdf")
+        self._build_pdf(pdf, owner_encrypted=False)
+
+        with mock.patch.object(pipeline.PageImageSource, "page", return_value=None):
+            stats = pipeline.convert(pdf, os.path.join(self.tmp, "out.docx"), skip_probe=True)
+
+        reasons = stats.get("image_skip_reasons") or {}
+        self.assertIn(
+            "source_unavailable", reasons,
+            "取图通道不可用却没记原因 —— 用户会拿到一份没图又没解释的 docx",
+        )
+
+    def test_reason_label_is_user_readable(self):
+        """新原因必须有人话标签，否则提示语会直接吐出英文键名。"""
+        from pdf2word.core.images import REASON_LABELS
+
+        self.assertIn("source_unavailable", REASON_LABELS)
 
 
 if __name__ == "__main__":
