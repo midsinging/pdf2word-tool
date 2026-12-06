@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf2word"
-version = "0.7.0"
+version = "0.8.0"
 description = "PDF 转 Word / PDF 拆分 / PDF 表格转 Excel 桌面工具（本地离线、OCR 内置、完全免费）"
 requires-python = ">=3.10"
 dependencies = [

@@ -192,6 +192,36 @@ def _image_messages(stats: dict) -> List[str]:
     return messages
 
 
+def _typography_messages(stats: dict) -> List[str]:
+    """
+    版式还原的提示语（四期）。
+
+    字号/加粗/对齐是从 OCR 框推的，不是从原件读的，所以要主动交代
+    "还原了几档字号、几行按加粗处理"，让用户知道哪些地方可能不准。
+    """
+    sizes = stats.get("type_sizes") or {}
+    heavy = stats.get("heavy_lines", 0) or 0
+    dedup = stats.get("dedup_paragraphs", 0) or 0
+    upscaled = stats.get("upscaled_pages", 0) or 0
+
+    messages: List[str] = []
+    if sizes or heavy:
+        detail = f"字号按行高还原为 {len(sizes)} 档"
+        if heavy:
+            detail += f"，{heavy} 行按黑体/加粗处理"
+        messages.append(
+            f"{detail}。字号、加粗、居中都是从扫描图像推断的，"
+            "不是从原件读取的；请核对标题与落款是否与原件一致。"
+        )
+    if dedup:
+        messages.append(f"有 {dedup} 处重复识别（红头/标题被拆成两遍）已自动合并，可省去手工删重。")
+    if upscaled:
+        messages.append(
+            f"有 {upscaled} 页判定为小字页，已按 3 倍分辨率重新识别（耗时略增，字更全）。"
+        )
+    return messages
+
+
 def build_hints(stats: dict) -> Hints:
     """根据转换统计生成分档提示。"""
     scanned = stats.get("scanned_pages", 0) or 0
@@ -250,6 +280,7 @@ def build_hints(stats: dict) -> Hints:
             "Word 里这几页已按横版页面排版（页面横放），请核对页面方向。"
         )
 
+    messages.extend(_typography_messages(stats))
     messages.extend(images)
     return Hints(level=level, messages=messages)
 

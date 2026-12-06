@@ -72,6 +72,12 @@ def new_stats() -> dict:
         "image_skip_reasons": {},
         "scan_photos": 0,
         "scan_seals": 0,
+        # 四期：版式还原（字号/加粗/字体/对齐）+ 自适应分辨率
+        "type_sizes": {},
+        "body_sizes": [],
+        "heavy_lines": 0,
+        "dedup_paragraphs": 0,
+        "upscaled_pages": 0,
     }
 
 
@@ -103,6 +109,10 @@ def _finalize_stats(stats: dict, seconds: float) -> dict:
     if photos:
         stats["photo_avg"] = round(sum(photos) / len(photos), 3)
         stats["photo_max"] = round(max(photos), 3)
+
+    bodies = sorted(stats.pop("body_sizes", []) or [])
+    if bodies:
+        stats["body_size_pt"] = bodies[len(bodies) // 2]
 
     return stats
 

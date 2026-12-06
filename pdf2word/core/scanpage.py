@@ -20,15 +20,23 @@ from .docx_writer import write_image, write_paragraph, write_table
 from .layout import merge_lines
 from .scan_images import _inside_ratio, find_scan_pictures
 from .scan_table import count_lines, estimate_skew, find_grids, rebuild_table
-from .textpage import guess_align
+from . import typography
 
 # 渲染倍率：2.0 在实测中兼顾识别率与速度（扫描件约 1.5 秒/页）
 RENDER_SCALE = 2.0
 
-# OCR 行聚类的纵向容差（像素，2 倍渲染下）
+# 小字页自适应提分辨率（四期）：
+# 2 倍渲染下行高中位数低于这个值，说明整页是小字（实测合同附件页 18~22px，
+# 公文正文 30~34px），这页按 UPSCALE_SCALE 重渲染再 OCR。
+# 实测收益有限但真实：合同 p27 271→291 字、p29 491→519 字（+3%~7%），
+# 速度代价约 +50%/页，所以只对判定为小字的页启用。
+DENSE_LINE_PX = 22.0
+UPSCALE_SCALE = 3.0
+
+# 行高聚行的纵向容差（像素，2 倍渲染下）
 OCR_LINE_TOL = 14
 
-# OCR 结果统一字号，避免行高抖动触发 size_changed 误判
+# OCR 结果统一字号（仅在无法估行高时兜底；正常路径由 typography 按行高换算）
 OCR_FONT_SIZE = 10.5
 
 # 强弱框分档：RapidOCR 默认把 <0.5 的框丢掉，小字（序号、单字表头）就在这一档。
@@ -125,8 +133,15 @@ def estimate_photo_likelihood(pil) -> float:
     return round(float(0.6 * s_uneven + 0.4 * s_white), 3)
 
 
-def _paras_from_items(items, stats: dict, img_w: int):
-    """把一批 OCR 文本块聚行、合并成段落（表格外的文字走这里）。返回段落列表。"""
+def _paras_from_items(items, stats: dict, img_w: int, gray=None):
+    """
+    把一批 OCR 文本块聚行、合并成段落（表格外的文字走这里）。返回段落列表。
+
+    版式（字号/加粗/字体/对齐）从 OCR 框里推断，见 core/typography：
+      - 字号：行高中位数 ÷ (渲染倍率 × 汉字 em 框系数)；
+      - 加粗/黑体：比正文大且不满宽的行，或汉字为主且墨密度高的行；
+      - 对齐：以本页正文左右边界为基准，不看页面宽度。
+    """
     if not items:
         return []
 
@@ -144,28 +159,66 @@ def _paras_from_items(items, stats: dict, img_w: int):
     for ln in lines:
         ln.sort(key=lambda d: d["x0"])
 
+    left, right = typography.page_margins(items, img_w)
+    width = max(right - left, 1.0)
+
     line_objs = []
     for ln in lines:
         txt = "".join(d["text"] for d in ln).strip()
         if not txt:
             continue
+        heights = sorted(d["bottom"] - d["top"] for d in ln)
+        h = heights[len(heights) // 2]
+        x0 = min(d["x0"] for d in ln)
+        x1 = max(d["x1"] for d in ln)
         line_objs.append(
             {
                 "text": txt,
-                "x0": min(d["x0"] for d in ln),
-                "x1": max(d["x1"] for d in ln),
+                "x0": x0,
+                "x1": x1,
                 "top": min(d["top"] for d in ln),
                 "bottom": max(d["bottom"] for d in ln),
-                # OCR 行高波动大，统一字号避免 size_changed 误判
-                "size": OCR_FONT_SIZE,
-                "bold": False,
-                "align": guess_align(
-                    min(d["x0"] for d in ln), max(d["x1"] for d in ln), img_w
+                "size": typography.pt_from_height(h, RENDER_SCALE),
+                "h_px": h,
+                "ink": typography.ink_ratio(gray, x0, x1, min(d["top"] for d in ln),
+                                            max(d["bottom"] for d in ln)),
+                "line_frac": (x1 - x0) / width,
+                "align": typography.classify_align(
+                    x0, x1, left, right,
+                    big_line=typography.pt_from_height(h, RENDER_SCALE) >= 20.0,
                 ),
                 "color": None,
                 "score": sum(d["score"] for d in ln) / len(ln),
             }
         )
+
+    if not line_objs:
+        return []
+
+    # 字号向正文基准吸附。基准取**跨页滑动中位数**而不是本页中位数：
+    # 单独按页算会让第 1 页正文 16.5、第 2 页 17.5，同一份文件里字号忽大忽小。
+    heights = [l["h_px"] for l in line_objs if l["h_px"] > 0]
+    page_body_h = float(sorted(heights)[len(heights) // 2]) if heights else 0.0
+    page_body = typography.pt_from_height(page_body_h, RENDER_SCALE)
+    seen = stats.setdefault("body_sizes", [])
+    if seen:
+        # 沿用上一页定的基准；只有整页字号明显换了体系（差 2pt 以上）才重新定标，
+        # 否则每页各算各的，同一份文件正文会 16.5 / 17.0 / 17.5 三档乱跳。
+        body = seen[-1]
+        if abs(page_body - body) > 2.0:
+            body = page_body
+    else:
+        body = page_body
+    seen.append(round(body, 1))
+    h_cap = page_body_h * typography.MAX_LINE_HEIGHT_RATIO if page_body_h else 0.0
+    for l in line_objs:
+        if h_cap and l["h_px"] > h_cap:
+            l["h_px"] = h_cap
+        l["size"] = typography.snap_by_height(l["h_px"], page_body_h, body, RENDER_SCALE)
+        l["bold"] = typography.is_heavy(l["text"], l["ink"], l["size"], body, l["line_frac"])
+        l["font"] = typography.face_for(l["bold"])
+        if l["bold"]:
+            stats["heavy_lines"] = stats.get("heavy_lines", 0) + 1
 
     paras, debug = merge_lines(line_objs, img_w, is_ocr=True)
     for d in debug:
@@ -178,8 +231,24 @@ def _paras_from_items(items, stats: dict, img_w: int):
             stats["ocr_scores"].append(avg)
             if avg < 0.5:
                 stats["ocr_low_lines"] += 1
-        para["size"] = OCR_FONT_SIZE
+        para["size"] = round(_median([l["size"] for l in para.get("lines", [])]) or OCR_FONT_SIZE, 1)
+        para["bold"] = bool(para.get("lines")) and para["lines"][0].get("bold", False)
+        para["font"] = typography.face_for(para["bold"])
+        sizes = stats.setdefault("type_sizes", {})
+        key = f"{para['size']:g}"
+        sizes[key] = sizes.get(key, 0) + 1
+
+    paras, dropped = typography.polish_paragraphs(paras)
+    if dropped:
+        stats["dedup_paragraphs"] = stats.get("dedup_paragraphs", 0) + dropped
     return paras
+
+
+def _median(vals):
+    vals = sorted(v for v in vals if v)
+    if not vals:
+        return None
+    return vals[len(vals) // 2]
 
 
 def _ocr_items(pil):
@@ -615,6 +684,11 @@ def read_scanned_page(pdf_doc, page_idx: int, stats: Optional[dict] = None):
     if angle and stats is not None:
         stats["rotated_pages"] = stats.get("rotated_pages", 0) + 1
 
+    # 四期：小字页自适应提分辨率。整页行高都很小的（合同附件、密密麻麻的条款），
+    # 2 倍渲染下 OCR 会成片漏字，这一页按 3 倍重渲染重 OCR，再把图与框一起缩回
+    # 2 倍坐标系 —— 下游（找表、插图、写出）都按 RENDER_SCALE 换算，不必跟着改。
+    pil, items = _maybe_upscale(pdf_doc, page_idx, pil, items, angle, stats)
+
     # 二期：歪页不再一拒了之。0.5°~8° 先转正，再交给找表逻辑。
     # 小于 0.5° 不转（插值糊字，得不偿失）；大于 8° 多半是方向错，已由 _orient 兜住。
     if items:
@@ -625,6 +699,57 @@ def read_scanned_page(pdf_doc, page_idx: int, stats: Optional[dict] = None):
                 stats["deskewed_pages"] = stats.get("deskewed_pages", 0) + 1
                 stats["deskew_angles"] = list(stats.get("deskew_angles") or []) + [round(skew, 1)]
     return pil, items, angle
+
+
+def _lines_median_height(items) -> float:
+    """整页行高的中位数（像素，2 倍渲染口径）。"""
+    hs = sorted(
+        it["bottom"] - it["top"] for it in items if len(it["text"].strip()) >= 4
+    )
+    if len(hs) < 6:
+        return 0.0
+    return float(hs[len(hs) // 2])
+
+
+def _rentate(pil, angle: int):
+    """按 _orient 给出的净旋转角把图转回去，用于"重渲染后重新对齐方向"。"""
+    if angle == 0:
+        return pil
+    return pil.rotate(angle, expand=True)
+
+
+def _maybe_upscale(pdf_doc, page_idx, pil, items, angle, stats):
+    """
+    小字页按 UPSCALE_SCALE 重渲染重 OCR，再把结果缩回 2 倍坐标系。
+
+    为什么缩小回来而不是全链路改倍率：插图判据（印章直径 240~420px、填满率）、
+    找表阈值都是按 2 倍渲染标定的，改倍率等于把这些阈值全调一遍；
+    缩回 2 倍时文字质量仍比直接 2 倍渲染好（OCR 是在 3 倍图上跑的）。
+    """
+    if stats is None or not items:
+        return pil, items
+    if _lines_median_height(items) >= DENSE_LINE_PX:
+        return pil, items
+
+    hi = render_page(pdf_doc, page_idx, scale=UPSCALE_SCALE)
+    hi = _rentate(hi, angle)
+    hi_items = _ocr_items(hi)
+    if not hi_items or _lines_median_height(hi_items) < DENSE_LINE_PX:
+        return pil, items
+
+    k = RENDER_SCALE / UPSCALE_SCALE
+    w = int(round(hi.size[0] * k))
+    h = int(round(hi.size[1] * k))
+    scaled = hi.convert("RGB").resize((w, h), Image.LANCZOS)
+    scaled_items = []
+    for it in hi_items:
+        d = dict(it)
+        for key in ("x0", "x1", "top", "bottom"):
+            d[key] = float(d[key]) * k
+        scaled_items.append(d)
+
+    stats["upscaled_pages"] = stats.get("upscaled_pages", 0) + 1
+    return scaled, scaled_items
 
 
 def _cell_ocr(crop_pil) -> str:
@@ -672,6 +797,8 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
     涂白用的是副本，当前这张表 OCR 补格仍然裁原图，不会被自己涂掉。
     """
     img_w, _ = pil.size
+    # 灰度图只算一次：字号/加粗判据要按行裁原始像素量墨密度
+    gray = np.asarray(pil.convert("L"))
     strong = [d for d in items if not d.get("weak")]
 
     def _wrap(ps):
@@ -703,7 +830,7 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
             stats["scan_table_failed"][key] = stats["scan_table_failed"].get(key, 0) + 1
 
     if not tables:
-        out = _wrap(_paras_from_items(strong, stats, img_w))
+        out = _wrap(_paras_from_items(strong, stats, img_w, gray))
         return _with_pictures(out, strong, items, pil, [], stats)
 
     # 表之间、表前后的文字各成一段落组：不能跨表聚行，否则表上表下会被合成一段
@@ -712,11 +839,11 @@ def scan_page_items(pil, items, stats: dict, mode: str = "layout") -> list:
     for table in tables:
         top, bottom = table.grid.bbox[1], table.grid.bbox[3]
         band = [d for d in strong if d["top"] >= cursor and d["bottom"] < top - 2]
-        out.extend(_wrap(_paras_from_items(band, stats, img_w)))
+        out.extend(_wrap(_paras_from_items(band, stats, img_w, gray)))
         out.append({"kind": "table", "rows": table.rows, "merges": table.merges, "y": top})
         cursor = bottom + 2
     tail = [d for d in strong if d["top"] >= cursor]
-    out.extend(_wrap(_paras_from_items(tail, stats, img_w)))
+    out.extend(_wrap(_paras_from_items(tail, stats, img_w, gray)))
     table_boxes = [t.grid.bbox for t in tables] + [h.bbox for h, _r, _c in hits]
     return _with_pictures(out, strong, items, pil, table_boxes, stats)
 

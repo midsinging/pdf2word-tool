@@ -13,6 +13,7 @@ from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml.ns import qn
 from docx.shared import Emu, Pt, RGBColor
 
 from ..infra.textsafe import clean_text
@@ -28,6 +29,27 @@ TABLE_FONT_SIZE = 9
 
 # 1pt = 12700 EMU（Word 内部单位）；PDF 的坐标单位也是 pt，所以换算就是乘这个数
 EMU_PER_PT = 12700
+
+# 西文字体统一 Times New Roman（与 WPS 转出来的公文一致；中文靠 eastAsia 属性）
+LATIN_FONT = "Times New Roman"
+
+
+def set_run_font(run, face: str) -> None:
+    """
+    给 run 设中文字体。
+
+    python-docx 的 `run.font.name` 只写 w:ascii / w:hAnsi，**不写 w:eastAsia** ——
+    中文字符走 eastAsia 属性，只设 ascii 的话 Word 里看到的还是默认宋体。
+    实测（2026-12-06）：不设 eastAsia 时，标题设成黑体也不生效。
+    """
+    if not face:
+        return
+    run.font.name = face
+    rpr = run._element.get_or_add_rPr()
+    rfonts = rpr.get_or_add_rFonts()
+    rfonts.set(qn("w:eastAsia"), face)
+    rfonts.set(qn("w:ascii"), LATIN_FONT)
+    rfonts.set(qn("w:hAnsi"), LATIN_FONT)
 
 
 def new_document() -> Document:
@@ -93,6 +115,8 @@ def write_paragraph(doc, para: dict, stats: dict, page_width: float) -> None:
     run.font.size = Pt(round(para["size"], 1))
     if para.get("bold"):
         run.font.bold = True
+    if para.get("font"):
+        set_run_font(run, para["font"])
     if para.get("color") is not None:
         run.font.color.rgb = para["color"]
 

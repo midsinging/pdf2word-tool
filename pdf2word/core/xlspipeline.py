@@ -133,11 +133,20 @@ def new_stats() -> dict:
         "ocr_scores": [],
         "photo_scores": [],
         "sheet_titles": [],
+        # 四期：scan_page_items 会写的版式键（转 Excel 只看表格，但要保证键齐）
+        "type_sizes": {},
+        "body_sizes": [],
+        "heavy_lines": 0,
+        "dedup_paragraphs": 0,
+        "upscaled_pages": 0,
     }
 
 
 def _finalize_stats(stats: dict, seconds: float) -> dict:
     stats["seconds"] = round(seconds, 2)
+    # 四期新增的版式键：转 Excel 只用表格，但统计要收干净（列表不该进报告）
+    stats.pop("body_sizes", None)
+    stats.pop("type_sizes", None)
     scores = stats.pop("ocr_scores", [])
     if scores:
         stats["ocr_avg"] = round(sum(scores) / len(scores), 4)

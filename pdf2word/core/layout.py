@@ -49,8 +49,19 @@ def should_merge(prev, cur, page_width, right_margin_ratio=0.80,
     pt = prev["text"].rstrip()
     ct = cur["text"].lstrip()
 
-    # 0. 居中行（标题、红头、落款）不与上下行合并
+    # 0. 居中行（标题、红头、落款）通常不与上下行合并；
+    #    但**标题本身跨行时会读成多个居中段**（河北住房核查实测：机关名一行、
+    #    事由一行，被拆成 4 段），所以同字号、行距正常的居中行要并回一段。
+    #    日期行单独排除：落款单位与日期都是居中/右对齐，并起来就成了"单位+日期"一行。
     if prev.get("align") == "center" or cur.get("align") == "center":
+        if (
+            prev.get("align") == cur.get("align") == "center"
+            and abs(prev["size"] - cur["size"]) <= 2.0
+            and not re.match(r"^[\d\s年月日]+$", ct)
+            and cur["top"] - prev["bottom"] <= max(prev["size"], 10.0) * 2.2
+            and not is_new_para_start(ct)
+        ):
+            return True, "centered_continuation"
         return False, "centered_line"
 
     # 1. 上一行以硬句末标点结尾 -> 段落已结束，不合并
